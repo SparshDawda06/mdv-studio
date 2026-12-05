@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""mdv-studio — live markdown study viewer for neovim with an integrated AI.
+
+    mdv FILE.md            open FILE.md as a clean formatted page, live-updating
+    mdv --print FILE.md    render to stdout (no viewer)
+    mdv --render SRC VIEW  one-shot render (used internally)
+    mdv --watch SRC VIEW   background watcher: re-render VIEW when SRC changes
+
+Inside the viewer (neovim):
+    <Space>a   toggle the integrated AI panel (pi, with this doc as context)
+    <Space>r   force re-render right now
+    <Space>f   file explorer of the document's folder
+    q          quit
+The page updates in real time when the source file changes — no reload needed.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+# ---------------------------------------------------------------- rendering
+
+try:
+    from io import StringIO
+    from rich.console import Console
+    from rich.table import Table
+    from rich import box
+    HAVE_RICH = True
+except Exception:  # rich is optional; tables degrade to plain text
+    HAVE_RICH = False
+    # if a rich-equipped venv exists, re-exec under it so tables render nicely
+    _venv = os.path.expanduser('~/.local/share/mdv-studio-venv/bin/python')
+    if os.path.exists(_venv) and os.path.realpath(sys.executable) != os.path.realpath(_venv):
+        os.execv(_venv, [_venv, os.path.realpath(__file__)] + sys.argv[1:])
+
+INLINE = [(re.compile(r'`([^`]+)`'), r'\1'),
+          (re.compile(r'\[([^\]]+)\]\([^)]+\)'), r'\1')]
+
+
+def width():
+    try:
+        return max(60, min(shutil.get_terminal_size((110, 40)).columns - 6, 140))
+    except Exception:
+        return 110
+
+
+def inline(s):
+    for rx, rep in INLINE:
+        s = rx.sub(rep, s)
+    return s
+
+
+def plain(s):  # table cells: drop ** and _ markers
+    return re.sub(r'\*\*(.+?)\*\*|__(.+?)__', lambda m: m.group(1) or m.group(2), inline(s))
+
+
+def cells(line):
+    line = line.strip().strip('|')
+    return [c.strip() for c in line.split('|')]
+
+
+def render_table(rows, w):
+    head, body = rows[0], rows[2:]
+    if HAVE_RICH:
+        t = Table(box=box.ROUNDED, show_header=True, header_style="", pad_edge=True,
+                  expand=False, show_lines=True)
+        for h in head:
+            t.add_column(plain(h), overflow="fold")
+        for r in body:
+            r = (r + [''] * len(head))[:len(head)]
+            t.add_row(*[plain(c) for c in r])
+        buf = StringIO()
+        Console(file=buf, width=w, color_system=None, force_terminal=False).print(t)
+        return [l.rstrip() for l in buf.getvalue().rstrip('\n').split('\n')]
+    out = ['  '.join(plain(c) for c in head)]
+    out.append('  '.join('-' * len(c) for c in head))
+    for r in body:
+        out.append('  '.join(plain(c) for c in (r + [''] * len(head))[:len(head)]))
+    return out
+
+
+# ---- super-md callout / container styling -------------------------------
+# Each container type gets a glyph + label; the bundled nvim syntax file
+# colorizes the box borders and titles by these markers.
+CALLOUT = {
+    'note':     ('✦', 'NOTE'),
+    'info':     ('ℹ', 'INFO'),
+    'tip':      ('✧', 'TIP'),
+    'success':  ('✓', 'SUCCESS'),
+    'warning':  ('⚠', 'WARNING'),
+    'danger':   ('✖', 'DANGER'),
+    'caution':  ('⚠', 'CAUTION'),
+    'important':('★', 'IMPORTANT'),
+    'question': ('?', 'QUESTION'),
+    'details':  ('▾', 'DETAILS'),
+    'spec':     ('≡', 'SPEC'),
+    'steps':    ('➤', 'STEPS'),
+}
+# GitHub-style `> [!TYPE]` aliases
+GH_ALIAS = {'note': 'note', 'tip': 'tip', 'important': 'important',
+            'warning': 'warning', 'caution': 'danger'}
+
+
+def emit_box(lines_out, kind, title, body, w):
+    """Emit a bordered callout/container box. body is a list of plain lines."""
+    glyph, label = CALLOUT.get(kind, ('•', kind.upper()))
+    head = f'{label}' + (f' · {title}' if title else '')
+    top_w = min(max(len(head) + 4, 12), w)
+    lines_out.append('╭─ ' + glyph + ' ' + head + ' ' + '─' * max(0, top_w - len(head) - 4))
+    for b in body:
+        lines_out.append('│ ' + b)
+    lines_out.append('╰' + '─' * (top_w - 1))
+
+
+def progress_bar(pct, w):
+    pct = max(0, min(100, int(float(pct))))
+    filled = round(pct / 10)
+    return '▰' * filled + '▱' * (10 - filled) + f' {pct}%'
+
+
+def convert(text, w):
+    out, lines, i, in_code = [], text.split('\n'), 0, False
+    while i < len(lines):
+        ln = lines[i]
+        # fenced code
+        if ln.strip().startswith('```'):
+            in_code = not in_code
+            out.append('    ' + '─' * 40)
+            i += 1
+            continue
+        if in_code:
+            out.append('    ' + ln)
+            i += 1
+            continue
+        # tables
+        if ln.lstrip().startswith('|') and i + 1 < len(lines) and re.match(r'^\s*\|?\s*:?-{2,}', lines[i + 1]):
+            rows = []
+            while i < len(lines) and lines[i].lstrip().startswith('|'):
+                rows.append(cells(lines[i]))
+                i += 1
+            out += render_table(rows, w)
+            continue
+        # :::container  (super-md)
+        m = re.match(r'^\s*:::\s*(\w+)\s*(.*)$', ln)
+        if m:
+            kind, title = m.group(1).lower(), m.group(2).strip()
+            body, i = [], i + 1
+            while i < len(lines) and not re.match(r'^\s*:::\s*$', lines[i]):
+                body.append(inline(lines[i].strip()))
+                i += 1
+            i += 1  # skip closing :::
+            if kind == 'details':
+                # foldable block: ▾ header line, indented body
+                out.append('▾ ' + (title or 'Details'))
+                for b in body:
+                    out.append('    ' + b)
+            else:
+                emit_box(out, kind, title, body, w)
+            continue
+        # GitHub callout  > [!TYPE] ...
+        m = re.match(r'^\s*>\s*\[!(\w+)\]\s*(.*)$', ln)
+        if m:
+            kind = GH_ALIAS.get(m.group(1).lower(), m.group(1).lower())
+            title = m.group(2).strip()
+            body, i = [], i + 1
+            while i < len(lines) and lines[i].lstrip().startswith('>'):
+                body.append(inline(re.sub(r'^\s*>\s?', '', lines[i])))
+                i += 1
+            emit_box(out, kind, title, body, w)
+            continue
+        # flashcard  ? question :: answer
+        m = re.match(r'^\s*\?\s+(.+?)\s*::\s+(.*)$', ln)
+        if m:
+            out.append('? ' + inline(m.group(1).strip()))
+            out.append('» ' + inline(m.group(2).strip()))
+            i += 1
+            continue
+        # progress bar  %%progress: 75%%  or  %%:75%%
+        m = re.match(r'^\s*%%\s*(?:progress:?\s*)?(\d+)\s*%%\s*$', ln, re.I)
+        if m:
+            out.append(progress_bar(m.group(1), w))
+            i += 1
+            continue
+        # headings
+        m = re.match(r'^(#{1,6})\s+(.*)$', ln)
+        if m:
+            lvl, txt = len(m.group(1)), plain(m.group(2)).strip()
+            mark = {1: '█ ', 2: '▌ ', 3: '▸ '}.get(lvl, '· ')
+            if lvl == 1:
+                out += [mark + txt.upper(), '═' * min(len(txt) + 2, w)]
+            elif lvl == 2:
+                out += [mark + txt, '─' * min(len(txt) + 2, w)]
+            else:
+                out.append(mark + txt)
+            i += 1
+            continue
+        # horizontal rule
+        if re.match(r'^\s*([-*_])\s*\1\s*\1[\s\1]*$', ln):
+            out.append('┄' * min(60, w))
+            i += 1
+            continue
+        # checklist / bullet
+        m = re.match(r'^(\s*)[-*+]\s+\[( |x|X)\]\s+(.*)$', ln)
+        if m:
+            box_g = '☑' if m.group(2).lower() == 'x' else '☐'
+            out.append(m.group(1) + box_g + ' ' + inline(m.group(3)))
+            i += 1
+            continue
+        m = re.match(r'^(\s*)[-*+]\s+(.*)$', ln)
+        if m:
+            out.append(m.group(1) + '• ' + inline(m.group(2)))
+            i += 1
+            continue
+        # blockquote
+        m = re.match(r'^(\s*)>\s?(.*)$', ln)
+        if m:
+            out.append(m.group(1) + '│ ' + inline(m.group(2)))
+            i += 1
+            continue
+        out.append(inline(ln))
+        i += 1
+    res = []
+    for l in out:
+        if l.strip() == '' and res and res[-1].strip() == '':
+            continue
+        res.append(l)
+    return '\n'.join(res).strip('\n') + '\n'
+
+
+def render_file(src, w=None):
+    with open(src, encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    return convert(text, w or width())
+
+
+def write_render(src, view):
+    tmp = view + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(render_file(src))
+    os.replace(tmp, view)  # atomic: nvim's checktime sees a clean swap
+
+
+# ---------------------------------------------------------------- modes
+
+def watch_mode(src, view):
+    """Detached loop: re-render view whenever src changes; exit when view is gone."""
+    try:
+        last = os.stat(src).st_mtime_ns
+    except OSError:
+        return
+    while True:
+        time.sleep(0.35)
+        if not os.path.exists(view):
+            return  # nvim exited and cleaned up
+        try:
+            m = os.stat(src).st_mtime_ns
+        except OSError:
+            return
+        if m != last:
+            last = m
+            try:
+                write_render(src, view)
+            except Exception:
+                return
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+
+    if '--watch' in sys.argv:
+        watch_mode(os.path.abspath(args[0]), os.path.abspath(args[1]))
+        return
+
+    if '--render' in sys.argv:
+        write_render(os.path.abspath(args[0]), os.path.abspath(args[1]))
+        return
+
+    if len(args) < 1:
+        sys.exit("usage: mdv FILE.md")
+    src = os.path.abspath(args[0])
+    if not os.path.exists(src):
+        sys.exit(f"mdv: no such file: {src}")
+
+    if '--print' in sys.argv or not sys.stdout.isatty():
+        sys.stdout.write(render_file(src))
+        return
+
+    nvim = shutil.which('nvim') or shutil.which('vim')
+    if not nvim:
+        sys.exit("mdv: neovim not found (install nvim)")
+
+    d = tempfile.mkdtemp(prefix='mdv-studio-')
+    view = os.path.join(d, os.path.basename(src)[:-3] + '.view')
+    write_render(src, view)
+
+    # detached live watcher (exits on its own when the view file disappears)
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), '--watch', src, view],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    cfg = os.path.join(HERE, 'nvim', 'init.lua')
+    if not os.path.exists(cfg):
+        cfg = ''
+    env = dict(os.environ, MDV_SOURCE=src, MDV_VIEW=view,
+               MDV_BIN=os.path.realpath(__file__))
+    argv = [nvim]
+    if cfg:
+        argv += ['-u', cfg]
+    argv += ['-R', view]
+    os.execve(nvim, argv, env)
+
+
+if __name__ == '__main__':
+    main()
