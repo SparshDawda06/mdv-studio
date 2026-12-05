@@ -111,7 +111,8 @@ local function ai_open()
     .. '. Read it (and anything else in its folder) with your tools for full context. '
     .. 'Help them understand, summarize, cross-reference, and explore everything about it.'
   vim.cmd('belowright 15new')
-  vim.fn.termopen({ 'pi', '--append-system-prompt', prompt },
+  -- locked to the local qwen4 model (pi settings enabledModels=[forge/qwen4])
+  vim.fn.termopen({ 'pi', '--model', 'qwen4', '--append-system-prompt', prompt },
     { cwd = (src and vim.fn.fnamemodify(src, ':p:h') or nil) })
   vim.b.mdv_ai = true
   vim.cmd('startinsert')
