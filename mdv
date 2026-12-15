@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """mdv-studio — live markdown study viewer for neovim with an integrated AI.
 
-    mdv FILE.md            open FILE.md as a clean formatted page, live-updating
-    mdv --print FILE.md    render to stdout (no viewer)
-    mdv --render SRC VIEW  one-shot render (used internally)
-    mdv --watch SRC VIEW   background watcher: re-render VIEW when SRC changes
+    mdv FILE.md             open FILE.md as a formatted page, live-updating
+    mdv DIR                 open an index of every .md note under DIR
+    mdv --print FILE.md     render to stdout (no viewer; also used for pipes)
+    mdv --quiz [PATH...]    flashcard quiz from `? Q :: A` lines (--new N caps new cards)
+    mdv --due [PATH...]     how many flashcards are due / new / weak
+    mdv --toggle SRC LINE   tick or untick the `- [ ]` item on SRC line LINE
+    mdv --render SRC VIEW   one-shot render (used internally)
+    mdv --watch SRC VIEW    background watcher: re-render VIEW when SRC changes
+    mdv --spawn SRC VIEW    render + start a watcher (used by the viewer)
 
-Inside the viewer (neovim):
-    <Space>a   toggle the integrated AI panel (pi, with this doc as context)
-    <Space>r   force re-render right now
-    <Space>f   file explorer of the document's folder
-    q          quit
-The page updates in real time when the source file changes — no reload needed.
+Environment overrides (mostly for tests):
+    MDV_SRS=path      flashcard state file (default ~/.local/share/mdv-studio/srs.json)
+    MDV_TODAY=YYYY-MM-DD  pretend today's date for the due logic
+    MDV_STUDY=dir     default folder for --quiz / --due (default ~/study)
 """
+import datetime
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -38,8 +44,28 @@ except Exception:  # rich is optional; tables degrade to plain text
     if os.path.exists(_venv) and os.path.realpath(sys.executable) != os.path.realpath(_venv):
         os.execv(_venv, [_venv, os.path.realpath(__file__)] + sys.argv[1:])
 
-INLINE = [(re.compile(r'`([^`]+)`'), r'\1'),
-          (re.compile(r'\[([^\]]+)\]\([^)]+\)'), r'\1')]
+# Private-use sentinels. The viewer conceals them and highlights the spans
+# between them. `mdv --print` never emits them.
+BO, BC = '', ''   # **bold**
+IO, IC = '', ''   # *italic*
+CO, CC = '', ''   # `code`
+
+CODE = re.compile(r'(`[^`\n]+`)')
+LINK = re.compile(r'\[([^\]]+)\]\(([^)\s]+)\)')
+BOLD1 = re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*')
+BOLD2 = re.compile(r'(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)')
+ITAL1 = re.compile(r'(?<![\w*])\*(?=[^\s*])([^*]+?)(?<=[^\s*])\*(?![\w*])')
+ITAL2 = re.compile(r'(?<!\w)_(?=[^\s_])([^_]+?)(?<=[^\s_])_(?!\w)')
+FENCE = re.compile(r'^\s*```')
+CHECK = re.compile(r'^(\s*)[-*+]\s+\[( |x|X)\]\s*(.*)$')
+CARD = re.compile(r'^\s*\?\s+(.+?)\s*::\s+(.*)$')
+CONTAINER_OPEN = re.compile(r'^\s*:::\s*(\w+)\s*(.*)$')
+CONTAINER_CLOSE = re.compile(r'^\s*:::\s*$')
+GH = re.compile(r'^\s*>\s*\[!(\w+)\]\s*(.*)$')
+PROG = re.compile(r'^\s*%%\s*(?:progress:?\s*)?(\d+)\s*%%\s*$', re.I)
+HEAD = re.compile(r'^(#{1,6})\s+(.*)$')
+TABLE_SEP = re.compile(r'^\s*\|?\s*:?-{2,}')
+HR = re.compile(r'^\s*([-*_])(\s*\1){2,}\s*$')
 
 
 def width():
@@ -49,14 +75,31 @@ def width():
         return 110
 
 
-def inline(s):
-    for rx, rep in INLINE:
-        s = rx.sub(rep, s)
-    return s
+def inline(s, marks=True):
+    """Markdown inline markup -> text. With marks=True, spans get sentinels."""
+    def wrap(o, c):
+        if marks:
+            return lambda m: o + m.group(1) + c
+        return lambda m: m.group(1)
+    # park code spans behind placeholders so emphasis can wrap around them
+    spans = []
+
+    def park(m):
+        spans.append(m.group(1)[1:-1])
+        return f'\x06{len(spans) - 1}\x07'
+    p = CODE.sub(park, s)
+    p = LINK.sub(r'\1', p)
+    p = BOLD1.sub(wrap(BO, BC), p)
+    p = BOLD2.sub(wrap(BO, BC), p)
+    p = ITAL1.sub(wrap(IO, IC), p)
+    p = ITAL2.sub(wrap(IO, IC), p)
+    return re.sub(r'\x06(\d+)\x07',
+                  lambda m: (CO + spans[int(m.group(1))] + CC) if marks else spans[int(m.group(1))],
+                  p)
 
 
-def plain(s):  # table cells: drop ** and _ markers
-    return re.sub(r'\*\*(.+?)\*\*|__(.+?)__', lambda m: m.group(1) or m.group(2), inline(s))
+def plain(s):  # table cells and headings: no sentinels
+    return inline(s, marks=False)
 
 
 def cells(line):
@@ -85,8 +128,6 @@ def render_table(rows, w):
 
 
 # ---- super-md callout / container styling -------------------------------
-# Each container type gets a glyph + label; the bundled nvim syntax file
-# colorizes the box borders and titles by these markers.
 CALLOUT = {
     'note':     ('✦', 'NOTE'),
     'info':     ('ℹ', 'INFO'),
@@ -106,187 +147,584 @@ GH_ALIAS = {'note': 'note', 'tip': 'tip', 'important': 'important',
             'warning': 'warning', 'caution': 'danger'}
 
 
-def emit_box(lines_out, kind, title, body, w):
-    """Emit a bordered callout/container box. body is a list of plain lines."""
-    glyph, label = CALLOUT.get(kind, ('•', kind.upper()))
-    head = f'{label}' + (f' · {title}' if title else '')
-    top_w = min(max(len(head) + 4, 12), w)
-    lines_out.append('╭─ ' + glyph + ' ' + head + ' ' + '─' * max(0, top_w - len(head) - 4))
-    for b in body:
-        lines_out.append('│ ' + b)
-    lines_out.append('╰' + '─' * (top_w - 1))
-
-
-def progress_bar(pct, w):
+def progress_bar(pct):
     pct = max(0, min(100, int(float(pct))))
     filled = round(pct / 10)
     return '▰' * filled + '▱' * (10 - filled) + f' {pct}%'
 
 
-def convert(text, w):
-    out, lines, i, in_code = [], text.split('\n'), 0, False
-    while i < len(lines):
-        ln = lines[i]
+class Ctx:
+    """Output under construction. Every output line keeps the source line it
+    came from, so the viewer can map a line back to the file for ticking boxes."""
+
+    def __init__(self, base='.', marks=True):
+        self.out = []        # (text, source line number; 0 = generated)
+        self.heads = []      # (out index, level, text)
+        self.folds = []      # (first out index, last out index), foldable blocks
+        self.links = {}      # out index -> absolute target of the first link
+        self.checks = []     # (out index, source line) for `- [ ]` items
+        self.indent = ''
+        self.base = base
+        self.marks = marks
+
+    def emit(self, text, src=0, raw=None):
+        text = self.indent + text
+        if not text.strip() and (not self.out or not self.out[-1][0].strip()):
+            return None  # collapse blank runs and drop leading blanks
+        idx = len(self.out)
+        self.out.append((text, src))
+        if raw:
+            m = LINK.search(raw)
+            if m and not re.match(r'^([a-z]+:|#)', m.group(2)):
+                t = os.path.normpath(os.path.join(self.base, m.group(2)))
+                if m.group(2).endswith('/'):
+                    t += '/'
+                self.links[idx] = t
+        return idx
+
+    def absorb(self, sub, prefix):
+        """Copy a sub-render (callout body) into this one, prefixing each line."""
+        mapping = {}
+        for k, (t, s) in enumerate(sub.out):
+            idx = self.emit(prefix + t, s)
+            if idx is not None:
+                mapping[k] = idx
+        for k, t in sub.links.items():
+            if k in mapping:
+                self.links[mapping[k]] = t
+        for k, s in sub.checks:
+            if k in mapping:
+                self.checks.append((mapping[k], s))
+
+    def trim(self):
+        while self.out and not self.out[-1][0].strip():
+            self.out.pop()
+
+
+def collect(items, i):
+    """Collect a :::container body starting at items[i]. Honors fences and
+    nested containers. Returns (body items, index of the closing :::)."""
+    body, depth, infence, n = [], 0, False, len(items)
+    while i < n:
+        t = items[i][0]
+        if FENCE.match(t):
+            infence = not infence
+        elif not infence:
+            if CONTAINER_CLOSE.match(t):
+                if depth == 0:
+                    return body, i
+                depth -= 1
+            elif CONTAINER_OPEN.match(t):
+                depth += 1
+        body.append(items[i])
+        i += 1
+    return body, i
+
+
+def box_block(ctx, kind, title, body, w, src):
+    """Bordered callout box. Body is rendered recursively, then framed."""
+    sub = Ctx(ctx.base, ctx.marks)
+    convert_items(body, sub, w - 2)
+    glyph, label = CALLOUT.get(kind, ('•', kind.upper()))
+    head = label + (f' · {title}' if title else '')
+    top_w = min(max(len(head) + 4, 12), w)
+    ctx.emit('╭─ ' + glyph + ' ' + head + ' ' + '─' * max(0, top_w - len(head) - 4), src)
+    ctx.absorb(sub, '│ ')
+    ctx.emit('╰' + '─' * (top_w - 1), src)
+
+
+def convert_items(items, ctx, w):
+    """items: list of (line text, source line number)."""
+    i, n = 0, len(items)
+    while i < n:
+        ln, src = items[i]
         # fenced code
-        if ln.strip().startswith('```'):
-            in_code = not in_code
-            out.append('    ' + '─' * 40)
+        if FENCE.match(ln):
+            ctx.emit('    ' + '─' * 40, src)
             i += 1
-            continue
-        if in_code:
-            out.append('    ' + ln)
-            i += 1
-            continue
-        # tables
-        if ln.lstrip().startswith('|') and i + 1 < len(lines) and re.match(r'^\s*\|?\s*:?-{2,}', lines[i + 1]):
-            rows = []
-            while i < len(lines) and lines[i].lstrip().startswith('|'):
-                rows.append(cells(lines[i]))
+            while i < n and not FENCE.match(items[i][0]):
+                ctx.emit('    ' + items[i][0], items[i][1])
                 i += 1
-            out += render_table(rows, w)
+            i += 1
+            ctx.emit('    ' + '─' * 40, src)
+            continue
+        # tables (rows that start with |)
+        if ln.lstrip().startswith('|'):
+            j, rows = i, []
+            while j < n and items[j][0].lstrip().startswith('|'):
+                rows.append((cells(items[j][0]), items[j][1]))
+                j += 1
+            if len(rows) >= 2 and TABLE_SEP.match(items[i + 1][0]):
+                for t in render_table([r for r, _ in rows], w - len(ctx.indent)):
+                    ctx.emit(t, rows[0][1])
+            else:
+                # a stray pipe row with no header (e.g. a row split off by a
+                # blockquote): show the cells as one readable line each
+                for r, s in rows:
+                    ctx.emit('• ' + ' — '.join(plain(c) for c in r if c), s)
+            i = j
             continue
         # :::container  (super-md)
-        m = re.match(r'^\s*:::\s*(\w+)\s*(.*)$', ln)
+        m = CONTAINER_OPEN.match(ln)
         if m:
-            kind, title = m.group(1).lower(), m.group(2).strip()
-            body, i = [], i + 1
-            while i < len(lines) and not re.match(r'^\s*:::\s*$', lines[i]):
-                body.append(inline(lines[i].strip()))
-                i += 1
-            i += 1  # skip closing :::
+            kind, title = m.group(1).lower(), plain(m.group(2).strip())
+            body, close = collect(items, i + 1)
+            i = close + 1
             if kind == 'details':
-                # foldable block: ▾ header line, indented body
-                out.append('▾ ' + (title or 'Details'))
-                for b in body:
-                    out.append('    ' + b)
+                head = ctx.emit('▾ ' + (title or 'Details'), src)
+                ctx.indent += '    '
+                convert_items(body, ctx, w - 4)
+                ctx.indent = ctx.indent[:-4]
+                if head is not None and len(ctx.out) - 1 > head:
+                    ctx.folds.append((head, len(ctx.out) - 1))
             else:
-                emit_box(out, kind, title, body, w)
+                box_block(ctx, kind, title, body, w, src)
             continue
         # GitHub callout  > [!TYPE] ...
-        m = re.match(r'^\s*>\s*\[!(\w+)\]\s*(.*)$', ln)
+        m = GH.match(ln)
         if m:
             kind = GH_ALIAS.get(m.group(1).lower(), m.group(1).lower())
-            title = m.group(2).strip()
-            body, i = [], i + 1
-            while i < len(lines) and lines[i].lstrip().startswith('>'):
-                body.append(inline(re.sub(r'^\s*>\s?', '', lines[i])))
-                i += 1
-            emit_box(out, kind, title, body, w)
+            title = plain(m.group(2).strip())
+            body, j = [], i + 1
+            while j < n and items[j][0].lstrip().startswith('>'):
+                body.append((re.sub(r'^\s*>\s?', '', items[j][0]), items[j][1]))
+                j += 1
+            box_block(ctx, kind, title, body, w, src)
+            i = j
             continue
-        # flashcard  ? question :: answer
-        m = re.match(r'^\s*\?\s+(.+?)\s*::\s+(.*)$', ln)
+        # flashcard  ? question :: answer  (question and answer fold together)
+        m = CARD.match(ln)
         if m:
-            out.append('? ' + inline(m.group(1).strip()))
-            out.append('» ' + inline(m.group(2).strip()))
+            q = ctx.emit('? ' + inline(m.group(1).strip(), ctx.marks), src)
+            a = ctx.emit('» ' + inline(m.group(2).strip(), ctx.marks), src)
+            if q is not None and a is not None:
+                ctx.folds.append((q, a))
             i += 1
             continue
         # progress bar  %%progress: 75%%  or  %%:75%%
-        m = re.match(r'^\s*%%\s*(?:progress:?\s*)?(\d+)\s*%%\s*$', ln, re.I)
+        m = PROG.match(ln)
         if m:
-            out.append(progress_bar(m.group(1), w))
+            ctx.emit(progress_bar(m.group(1)), src)
             i += 1
             continue
         # headings
-        m = re.match(r'^(#{1,6})\s+(.*)$', ln)
+        m = HEAD.match(ln)
         if m:
             lvl, txt = len(m.group(1)), plain(m.group(2)).strip()
             mark = {1: '█ ', 2: '▌ ', 3: '▸ '}.get(lvl, '· ')
             if lvl == 1:
-                out += [mark + txt.upper(), '═' * min(len(txt) + 2, w)]
+                idx = ctx.emit(mark + txt.upper(), src)
+                ctx.emit('═' * min(len(txt) + 2, w), src)
             elif lvl == 2:
-                out += [mark + txt, '─' * min(len(txt) + 2, w)]
+                idx = ctx.emit(mark + txt, src)
+                ctx.emit('─' * min(len(txt) + 2, w), src)
             else:
-                out.append(mark + txt)
+                idx = ctx.emit(mark + txt, src)
+            if idx is not None:
+                ctx.heads.append((idx, lvl, txt))
             i += 1
             continue
-        # horizontal rule
-        if re.match(r'^\s*([-*_])\s*\1\s*\1[\s\1]*$', ln):
-            out.append('┄' * min(60, w))
+        # horizontal rule (checked before bullets: "- - -" is a rule)
+        if HR.match(ln):
+            ctx.emit('┄' * min(60, w), src)
             i += 1
             continue
-        # checklist / bullet
-        m = re.match(r'^(\s*)[-*+]\s+\[( |x|X)\]\s+(.*)$', ln)
+        # checklist item
+        m = CHECK.match(ln)
         if m:
             box_g = '☑' if m.group(2).lower() == 'x' else '☐'
-            out.append(m.group(1) + box_g + ' ' + inline(m.group(3)))
+            idx = ctx.emit(m.group(1) + box_g + ' ' + inline(m.group(3), ctx.marks), src, ln)
+            if idx is not None:
+                ctx.checks.append((idx, src))
             i += 1
             continue
+        # bullet
         m = re.match(r'^(\s*)[-*+]\s+(.*)$', ln)
         if m:
-            out.append(m.group(1) + '• ' + inline(m.group(2)))
+            ctx.emit(m.group(1) + '• ' + inline(m.group(2), ctx.marks), src, ln)
             i += 1
             continue
         # blockquote
         m = re.match(r'^(\s*)>\s?(.*)$', ln)
         if m:
-            out.append(m.group(1) + '│ ' + inline(m.group(2)))
+            ctx.emit(m.group(1) + '│ ' + inline(m.group(2), ctx.marks), src, ln)
             i += 1
             continue
-        out.append(inline(ln))
+        ctx.emit(inline(ln, ctx.marks), src, ln)
         i += 1
-    res = []
-    for l in out:
-        if l.strip() == '' and res and res[-1].strip() == '':
+
+
+def count_checks(items):
+    done = total = 0
+    infence = False
+    for ln, _ in items:
+        if FENCE.match(ln):
+            infence = not infence
             continue
-        res.append(l)
-    return '\n'.join(res).strip('\n') + '\n'
+        m = None if infence else CHECK.match(ln)
+        if m:
+            total += 1
+            done += m.group(2).lower() == 'x'
+    return done, total
+
+
+def convert(text, w, base='.', marks=True):
+    ctx = Ctx(base, marks)
+    items = [(l, k + 1) for k, l in enumerate(text.split('\n'))]
+    done, total = count_checks(items)
+    if total:
+        pct = round(100 * done / total)
+        ctx.emit(f'◆ Progress  {progress_bar(pct)}  {done}/{total} done', 0)
+        ctx.emit('', 0)
+    convert_items(items, ctx, w)
+    ctx.trim()
+    return ctx
+
+
+def md_files(path):
+    """All .md files under path (or [path] if it is a file), skipping hidden and _-folders."""
+    if os.path.isfile(path):
+        return [path]
+    found = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(('.', '_')))
+        for f in sorted(files):
+            if f.endswith('.md'):
+                found.append(os.path.join(root, f))
+    return found
+
+
+def read_text(path):
+    with open(path, encoding='utf-8', errors='replace') as f:
+        return f.read()
+
+
+def first_title(text, fallback):
+    for ln in text.split('\n'):
+        m = HEAD.match(ln)
+        if m:
+            return plain(m.group(2)).strip()
+    return fallback
+
+
+def index_markdown(d):
+    """Generated Super-MD page listing every note under d, with progress and cards."""
+    d = os.path.abspath(d)
+    t = today().isoformat()
+    srs = load_srs()
+    groups = {}
+    for f in md_files(d):
+        groups.setdefault(os.path.dirname(os.path.relpath(f, d)), []).append(f)
+    lines = [f'# Index · {os.path.basename(d) or d}', '']
+    lines.append(f'{sum(len(v) for v in groups.values())} notes. Press Enter on a line to open it.')
+    for g in sorted(groups):
+        lines += ['', f'## {g or "(this folder)"}', '']
+        for f in groups[g]:
+            text = read_text(f)
+            parts = []
+            done, total = count_checks([(l, 0) for l in text.split('\n')])
+            if total:
+                parts.append(f'{done}/{total} done')
+            cards = parse_cards(f)
+            if cards:
+                due = sum(1 for c in cards if c['id'] in srs and srs[c['id']]['due'] <= t)
+                parts.append(f'{len(cards)} cards' + (f', {due} due' if due else ''))
+            title = first_title(text, os.path.splitext(os.path.basename(f))[0])
+            tail = ('  ·  ' + '  ·  '.join(parts)) if parts else ''
+            lines.append(f'- [{title}]({f}){tail}')
+    return '\n'.join(lines) + '\n'
+
+
+def render_ctx(src, marks=True, w=None):
+    w = w or width()
+    if os.path.isdir(src):
+        return convert(index_markdown(src), w, src, marks)
+    return convert(read_text(src), w, os.path.dirname(src), marks)
 
 
 def render_file(src, w=None):
-    with open(src, encoding='utf-8', errors='replace') as f:
-        text = f.read()
-    return convert(text, w or width())
+    """Plain text for --print (no sentinels)."""
+    ctx = render_ctx(src, marks=False, w=w)
+    return '\n'.join(t for t, _ in ctx.out) + '\n'
+
+
+def sidecar(ctx, src):
+    """Line data for the viewer. Line numbers are 1-based, like nvim's."""
+    return {
+        'src': src,
+        'map': [s for _, s in ctx.out],
+        'heads': [[i + 1, lvl, t] for i, lvl, t in ctx.heads],
+        'folds': [[a + 1, b + 1] for a, b in ctx.folds],
+        'links': {str(i + 1): t for i, t in ctx.links.items()},
+        'checks': [i + 1 for i, _ in ctx.checks],
+    }
+
+
+def write_atomic(path, data):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        f.write(data)
+    os.replace(tmp, path)
 
 
 def write_render(src, view):
-    tmp = view + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(render_file(src))
-    os.replace(tmp, view)  # atomic: nvim's checktime sees a clean swap
+    ctx = render_ctx(src, marks=True)
+    text = '\n'.join(t for t, _ in ctx.out) + '\n'
+    # sidecar first, so a reload that sees the new view also sees its map
+    write_atomic(view + '.json', json.dumps(sidecar(ctx, src)))
+    write_atomic(view, text)  # atomic: nvim's checktime sees a clean swap
 
 
-# ---------------------------------------------------------------- modes
+# ---------------------------------------------------------------- live watch
+
+def signature(src):
+    if os.path.isdir(src):
+        sig = []
+        for f in md_files(src):
+            try:
+                sig.append((f, os.stat(f).st_mtime_ns))
+            except OSError:
+                pass
+        return sig
+    try:
+        return os.stat(src).st_mtime_ns
+    except OSError:
+        return None
+
 
 def watch_mode(src, view):
-    """Detached loop: re-render view whenever src changes; exit when view is gone."""
-    try:
-        last = os.stat(src).st_mtime_ns
-    except OSError:
-        return
+    """Detached loop: re-render view whenever src (file or folder) changes; exit when view is gone."""
+    last = signature(src)
     while True:
         time.sleep(0.35)
         if not os.path.exists(view):
             return  # nvim exited and cleaned up
-        try:
-            m = os.stat(src).st_mtime_ns
-        except OSError:
+        cur = signature(src)
+        if cur is None:
             return
-        if m != last:
-            last = m
+        if cur != last:
+            last = cur
             try:
                 write_render(src, view)
             except Exception:
                 return
 
 
+def start_watcher(src, view):
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), '--watch', src, view],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+# ---------------------------------------------------------------- checklists
+
+def toggle_checkbox(src, lineno):
+    """Tick or untick the checklist item on one source line. Refuses anything else."""
+    with open(src, encoding='utf-8', newline='') as f:
+        lines = f.read().split('\n')
+    if not 1 <= lineno <= len(lines):
+        sys.exit(f'mdv: line {lineno} is outside {src}')
+    m = CHECK.match(lines[lineno - 1])
+    if not m:
+        sys.exit(f'mdv: line {lineno} of {src} is not a checklist item; nothing changed')
+    mark = ' ' if m.group(2).lower() == 'x' else 'x'
+    pos = m.start(2)
+    lines[lineno - 1] = lines[lineno - 1][:pos] + mark + lines[lineno - 1][pos + 1:]
+    tmp = src + '.mdv-tmp'
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        f.write('\n'.join(lines))
+    os.replace(tmp, src)
+    print('ticked' if mark == 'x' else 'unticked')
+
+
+# ---------------------------------------------------------------- flashcards
+
+INTERVALS = [1, 2, 4, 8, 16, 32]  # days between reviews for boxes 1..6
+
+
+def today():
+    t = os.environ.get('MDV_TODAY')
+    return datetime.date.fromisoformat(t) if t else datetime.date.today()
+
+
+def srs_path():
+    return os.environ.get('MDV_SRS') or os.path.expanduser('~/.local/share/mdv-studio/srs.json')
+
+
+def load_srs():
+    try:
+        with open(srs_path(), encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_srs(db):
+    p = srs_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    write_atomic(p, json.dumps(db, ensure_ascii=False, indent=1))
+
+
+def parse_cards(path):
+    """`? Q :: A` lines outside code fences."""
+    cards, infence = [], False
+    src = os.path.abspath(path)
+    for k, ln in enumerate(read_text(path).split('\n'), 1):
+        if FENCE.match(ln):
+            infence = not infence
+            continue
+        m = None if infence else CARD.match(ln)
+        if m:
+            q, a = m.group(1).strip(), m.group(2).strip()
+            cid = hashlib.sha1((src + '\n' + q).encode('utf-8')).hexdigest()[:16]
+            cards.append({'id': cid, 'q': q, 'a': a, 'src': src, 'line': k})
+    return cards
+
+
+def find_cards(paths):
+    cards = []
+    for p in paths:
+        for f in md_files(os.path.abspath(p)):
+            cards.extend(parse_cards(f))
+    return cards
+
+
+def run_quiz(paths, new_limit):
+    cards = find_cards(paths)
+    if not cards:
+        print('No flashcards found (write them as `? Question :: Answer`).')
+        return
+    db = load_srs()
+    t = today().isoformat()
+    due = [c for c in cards if c['id'] in db and db[c['id']]['due'] <= t]
+    due.sort(key=lambda c: (db[c['id']]['box'], db[c['id']]['due']))
+    new = [c for c in cards if c['id'] not in db][:new_limit]
+    queue = due + new
+    print(f'{len(due)} due, {len(new)} new this session (cap {new_limit}).')
+    if not queue:
+        print('Nothing to review today. Come back tomorrow.')
+        return
+    known = missed = reviewed = 0
+    requeued = set()
+    try:
+        while queue:
+            c = queue.pop(0)
+            rec = db.get(c['id'])
+            label = 'new' if rec is None else f"box {rec['box']}"
+            where = os.path.relpath(c['src'], os.path.abspath(paths[0])) if os.path.isdir(paths[0]) else os.path.basename(c['src'])
+            print(f'\n[{reviewed + 1}/{reviewed + 1 + len(queue)}] {where} · {label}')
+            print('Q: ' + c['q'])
+            if input('  Enter to show the answer (q to stop): ').strip().lower() == 'q':
+                break
+            print('A: ' + c['a'])
+            while True:
+                r = input('  Did you know it? [y/n/q]: ').strip().lower()
+                if r in ('y', 'n', 'q'):
+                    break
+                print('  Please type y, n or q.')
+            if r == 'q':
+                break
+            reviewed += 1
+            if rec is None:
+                rec = {'box': 1, 'due': t, 'reps': 0, 'lapses': 0,
+                       'q': c['q'], 'a': c['a'], 'src': c['src'], 'line': c['line']}
+            rec.update(q=c['q'], a=c['a'], src=c['src'], line=c['line'])
+            rec['reps'] += 1
+            if r == 'y':
+                known += 1
+                rec['box'] = min(6, rec['box'] + 1)
+                rec['due'] = (today() + datetime.timedelta(days=INTERVALS[rec['box'] - 1])).isoformat()
+            else:
+                missed += 1
+                rec['lapses'] += 1
+                rec['box'] = 1
+                rec['due'] = t  # comes back again soon
+                if c['id'] not in requeued:
+                    requeued.add(c['id'])
+                    queue.append(c)
+            db[c['id']] = rec
+            save_srs(db)  # after every card, so a crash loses nothing
+    except EOFError:
+        pass
+    print(f'\nDone: {reviewed} reviewed, {known} known, {missed} missed. Saved to {srs_path()}')
+
+
+def show_due(paths):
+    cards = find_cards(paths)
+    db = load_srs()
+    t = today().isoformat()
+    new = [c for c in cards if c['id'] not in db]
+    due = [c for c in cards if c['id'] in db and db[c['id']]['due'] <= t]
+    weak = [c for c in cards if c['id'] in db and db[c['id']]['box'] <= 2]
+    print(f'Flashcards in {", ".join(paths)}: {len(cards)}')
+    print(f'  due today: {len(due)}')
+    print(f'  new (never asked): {len(new)}')
+    print(f'  weak (box 1-2): {len(weak)}')
+
+
+# ---------------------------------------------------------------- modes
+
+USAGE = """usage: mdv FILE.md | DIR
+       mdv --print FILE.md
+       mdv --quiz [FILE_OR_DIR ...] [--new N]
+       mdv --due [FILE_OR_DIR ...]
+"""
+
+
+def parse_args(argv):
+    flags, vals, pos = set(), {}, []
+    it = iter(argv)
+    for a in it:
+        if a == '--new':
+            vals['new'] = next(it, '20')
+        elif a.startswith('--'):
+            flags.add(a)
+        else:
+            pos.append(a)
+    return flags, vals, pos
+
+
+def default_study():
+    return os.path.expanduser(os.environ.get('MDV_STUDY', '~/study'))
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    flags, vals, pos = parse_args(sys.argv[1:])
 
-    if '--watch' in sys.argv:
-        watch_mode(os.path.abspath(args[0]), os.path.abspath(args[1]))
+    if '--toggle' in flags:
+        if len(pos) != 2:
+            sys.exit(USAGE)
+        return toggle_checkbox(os.path.abspath(pos[0]), int(pos[1]))
+
+    if '--watch' in flags:
+        watch_mode(os.path.abspath(pos[0]), os.path.abspath(pos[1]))
         return
 
-    if '--render' in sys.argv:
-        write_render(os.path.abspath(args[0]), os.path.abspath(args[1]))
+    if '--render' in flags:
+        write_render(os.path.abspath(pos[0]), os.path.abspath(pos[1]))
         return
 
-    if len(args) < 1:
-        sys.exit("usage: mdv FILE.md")
-    src = os.path.abspath(args[0])
+    if '--spawn' in flags:
+        src, view = os.path.abspath(pos[0]), os.path.abspath(pos[1])
+        write_render(src, view)
+        start_watcher(src, view)
+        return
+
+    if '--quiz' in flags:
+        return run_quiz(pos or [default_study()], int(vals.get('new', 20)))
+
+    if '--due' in flags:
+        return show_due(pos or [default_study()])
+
+    if len(pos) < 1:
+        sys.exit(USAGE)
+    src = os.path.abspath(pos[0])
     if not os.path.exists(src):
-        sys.exit(f"mdv: no such file: {src}")
+        sys.exit(f"mdv: no such file or folder: {src}")
 
-    if '--print' in sys.argv or not sys.stdout.isatty():
+    if '--print' in flags or not sys.stdout.isatty():
         sys.stdout.write(render_file(src))
         return
 
@@ -295,20 +733,15 @@ def main():
         sys.exit("mdv: neovim not found (install nvim)")
 
     d = tempfile.mkdtemp(prefix='mdv-studio-')
-    view = os.path.join(d, os.path.basename(src)[:-3] + '.view')
+    name = os.path.basename(src.rstrip('/'))
+    view = os.path.join(d, (name[:-3] if name.endswith('.md') else name) + '.view')
     write_render(src, view)
-
-    # detached live watcher (exits on its own when the view file disappears)
-    subprocess.Popen(
-        [sys.executable, os.path.realpath(__file__), '--watch', src, view],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    start_watcher(src, view)
 
     cfg = os.path.join(HERE, 'nvim', 'init.lua')
     if not os.path.exists(cfg):
         cfg = ''
-    env = dict(os.environ, MDV_SOURCE=src, MDV_VIEW=view,
+    env = dict(os.environ, MDV_SOURCE=src, MDV_VIEW=view, MDV_DIR=d,
                MDV_BIN=os.path.realpath(__file__))
     argv = [nvim]
     if cfg:
