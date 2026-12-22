@@ -115,10 +115,13 @@ mdv --toggle SRC LINE       tick/untick the checklist item on a line (used by <S
 
 ## Tests
 
-The renderer, quiz, checklist toggle and viewer were checked with `mdv --print`,
-scripted quiz runs, and `nvim --headless` (folds, toggle, outline, links, live
-reload, and the AI panel with a stand-in `pi` script). Feel free to rerun the same
-kinds of checks after changes.
+```bash
+python3 -m unittest
+```
+
+These cover rendering, links, the quiz, ticking checkboxes and live updates. They use
+temporary folders only, never your notes or your flashcard progress. The neovim side
+(folds, keymaps, AI panel) is checked by hand.
 
 ## Repo layout
 
@@ -127,5 +130,6 @@ mdv-studio/
 ├── mdv              # the launcher (python, single file)
 ├── nvim/init.lua    # bundled neovim setup
 ├── SUPERMD.md       # Super-MD syntax reference
+├── test_mdv.py      # tests
 └── install.sh
 ```

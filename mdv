@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -51,12 +52,12 @@ IO, IC = '', ''   # *italic*
 CO, CC = '', ''   # `code`
 
 CODE = re.compile(r'(`[^`\n]+`)')
-LINK = re.compile(r'\[([^\]]+)\]\(([^)\s]+)\)')
+LINK = re.compile(r'\[([^\]]+)\]\((?:<([^<>\n]+)>|([^)\s]+))\)')  # [text](target) or [text](<target with spaces>)
 BOLD1 = re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*')
 BOLD2 = re.compile(r'(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)')
 ITAL1 = re.compile(r'(?<![\w*])\*(?=[^\s*])([^*]+?)(?<=[^\s*])\*(?![\w*])')
 ITAL2 = re.compile(r'(?<!\w)_(?=[^\s_])([^_]+?)(?<=[^\s_])_(?!\w)')
-FENCE = re.compile(r'^\s*```')
+FENCE = re.compile(r'^\s*(`{3,}(?!.*`)|~{3,})(.*)$')
 CHECK = re.compile(r'^(\s*)[-*+]\s+\[( |x|X)\]\s*(.*)$')
 CARD = re.compile(r'^\s*\?\s+(.+?)\s*::\s+(.*)$')
 CONTAINER_OPEN = re.compile(r'^\s*:::\s*(\w+)\s*(.*)$')
@@ -66,6 +67,19 @@ PROG = re.compile(r'^\s*%%\s*(?:progress:?\s*)?(\d+)\s*%%\s*$', re.I)
 HEAD = re.compile(r'^(#{1,6})\s+(.*)$')
 TABLE_SEP = re.compile(r'^\s*\|?\s*:?-{2,}')
 HR = re.compile(r'^\s*([-*_])(\s*\1){2,}\s*$')
+
+
+def fence_step(line, fence):
+    """Track code blocks. `fence` is the marker of the open block, or None.
+    Returns the marker that is open after this line. A block closes only on the
+    same character, at least as long as the opening one, with nothing after it."""
+    m = FENCE.match(line)
+    if not m:
+        return fence
+    if fence is None:
+        return m.group(1)
+    mark = m.group(1)
+    return None if mark[0] == fence[0] and len(mark) >= len(fence) and not m.group(2).strip() else fence
 
 
 def width():
@@ -175,9 +189,12 @@ class Ctx:
         self.out.append((text, src))
         if raw:
             m = LINK.search(raw)
-            if m and not re.match(r'^([a-z]+:|#)', m.group(2)):
-                t = os.path.normpath(os.path.join(self.base, m.group(2)))
-                if m.group(2).endswith('/'):
+            target = m and (m.group(2) or m.group(3))
+            if target and not re.match(r'^([a-z]+:|#)', target):
+                t = os.path.normpath(os.path.join(self.base, target))
+                if not os.path.exists(t):  # e.g. my%20note.md
+                    t = os.path.normpath(os.path.join(self.base, urllib.parse.unquote(target)))
+                if target.endswith('/'):
                     t += '/'
                 self.links[idx] = t
         return idx
@@ -204,12 +221,11 @@ class Ctx:
 def collect(items, i):
     """Collect a :::container body starting at items[i]. Honors fences and
     nested containers. Returns (body items, index of the closing :::)."""
-    body, depth, infence, n = [], 0, False, len(items)
+    body, depth, fence, n = [], 0, None, len(items)
     while i < n:
         t = items[i][0]
-        if FENCE.match(t):
-            infence = not infence
-        elif not infence:
+        was, fence = fence, fence_step(t, fence)
+        if was is None and fence is None:
             if CONTAINER_CLOSE.match(t):
                 if depth == 0:
                     return body, i
@@ -241,8 +257,9 @@ def convert_items(items, ctx, w):
         # fenced code
         if FENCE.match(ln):
             ctx.emit('    ' + '─' * 40, src)
+            fence = fence_step(ln, None)
             i += 1
-            while i < n and not FENCE.match(items[i][0]):
+            while i < n and fence_step(items[i][0], fence) is not None:
                 ctx.emit('    ' + items[i][0], items[i][1])
                 i += 1
             i += 1
@@ -356,12 +373,10 @@ def convert_items(items, ctx, w):
 
 def count_checks(items):
     done = total = 0
-    infence = False
+    fence = None
     for ln, _ in items:
-        if FENCE.match(ln):
-            infence = not infence
-            continue
-        m = None if infence else CHECK.match(ln)
+        fence = fence_step(ln, fence)
+        m = None if fence else CHECK.match(ln)
         if m:
             total += 1
             done += m.group(2).lower() == 'x'
@@ -431,7 +446,8 @@ def index_markdown(d):
                 parts.append(f'{len(cards)} cards' + (f', {due} due' if due else ''))
             title = first_title(text, os.path.splitext(os.path.basename(f))[0])
             tail = ('  ·  ' + '  ·  '.join(parts)) if parts else ''
-            lines.append(f'- [{title}]({f}){tail}')
+            title = title.replace('[', '(').replace(']', ')')
+            lines.append(f'- [{title}](<{f}>){tail}')
     return '\n'.join(lines) + '\n'
 
 
@@ -461,9 +477,13 @@ def sidecar(ctx, src):
 
 
 def write_atomic(path, data):
-    tmp = path + '.tmp'
+    """Replace a file in one step. Keeps symlinks and file permissions."""
+    path = os.path.realpath(path)
+    tmp = path + '.mdv-tmp'
     with open(tmp, 'w', encoding='utf-8', newline='') as f:
         f.write(data)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
     os.replace(tmp, path)
 
 
@@ -501,13 +521,13 @@ def watch_mode(src, view):
             return  # nvim exited and cleaned up
         cur = signature(src)
         if cur is None:
-            return
+            continue  # many editors save by replacing the file, so it can vanish briefly
         if cur != last:
             last = cur
             try:
                 write_render(src, view)
             except Exception:
-                return
+                pass  # keep the old page; the next save tries again
 
 
 def start_watcher(src, view):
@@ -532,10 +552,7 @@ def toggle_checkbox(src, lineno):
     mark = ' ' if m.group(2).lower() == 'x' else 'x'
     pos = m.start(2)
     lines[lineno - 1] = lines[lineno - 1][:pos] + mark + lines[lineno - 1][pos + 1:]
-    tmp = src + '.mdv-tmp'
-    with open(tmp, 'w', encoding='utf-8', newline='') as f:
-        f.write('\n'.join(lines))
-    os.replace(tmp, src)
+    write_atomic(src, '\n'.join(lines))
     print('ticked' if mark == 'x' else 'unticked')
 
 
@@ -553,29 +570,34 @@ def srs_path():
     return os.environ.get('MDV_SRS') or os.path.expanduser('~/.local/share/mdv-studio/srs.json')
 
 
-def load_srs():
+def load_srs(strict=False):
+    """Flashcard progress. With strict=True an unreadable file stops the program,
+    so a quiz never saves an empty record over progress that could be repaired."""
     try:
         with open(srs_path(), encoding='utf-8') as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        if strict:
+            sys.exit(f'mdv: cannot read your flashcard progress in {srs_path()} ({e}).\n'
+                     'Nothing was changed. Repair that file, or move it away to start fresh.')
         return {}
 
 
 def save_srs(db):
     p = srs_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
     write_atomic(p, json.dumps(db, ensure_ascii=False, indent=1))
 
 
 def parse_cards(path):
     """`? Q :: A` lines outside code fences."""
-    cards, infence = [], False
+    cards, fence = [], None
     src = os.path.abspath(path)
     for k, ln in enumerate(read_text(path).split('\n'), 1):
-        if FENCE.match(ln):
-            infence = not infence
-            continue
-        m = None if infence else CARD.match(ln)
+        fence = fence_step(ln, fence)
+        m = None if fence else CARD.match(ln)
         if m:
             q, a = m.group(1).strip(), m.group(2).strip()
             cid = hashlib.sha1((src + '\n' + q).encode('utf-8')).hexdigest()[:16]
@@ -596,7 +618,7 @@ def run_quiz(paths, new_limit):
     if not cards:
         print('No flashcards found (write them as `? Question :: Answer`).')
         return
-    db = load_srs()
+    db = load_srs(strict=True)
     t = today().isoformat()
     due = [c for c in cards if c['id'] in db and db[c['id']]['due'] <= t]
     due.sort(key=lambda c: (db[c['id']]['box'], db[c['id']]['due']))
@@ -646,14 +668,14 @@ def run_quiz(paths, new_limit):
                     queue.append(c)
             db[c['id']] = rec
             save_srs(db)  # after every card, so a crash loses nothing
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         pass
     print(f'\nDone: {reviewed} reviewed, {known} known, {missed} missed. Saved to {srs_path()}')
 
 
 def show_due(paths):
     cards = find_cards(paths)
-    db = load_srs()
+    db = load_srs(strict=True)
     t = today().isoformat()
     new = [c for c in cards if c['id'] not in db]
     due = [c for c in cards if c['id'] in db and db[c['id']]['due'] <= t]
@@ -686,6 +708,13 @@ def parse_args(argv):
     return flags, vals, pos
 
 
+def number(text, what):
+    try:
+        return int(text)
+    except ValueError:
+        sys.exit(f'mdv: {what} must be a number, not {text!r}')
+
+
 def default_study():
     return os.path.expanduser(os.environ.get('MDV_STUDY', '~/study'))
 
@@ -696,7 +725,7 @@ def main():
     if '--toggle' in flags:
         if len(pos) != 2:
             sys.exit(USAGE)
-        return toggle_checkbox(os.path.abspath(pos[0]), int(pos[1]))
+        return toggle_checkbox(os.path.abspath(pos[0]), number(pos[1], 'the line'))
 
     if '--watch' in flags:
         watch_mode(os.path.abspath(pos[0]), os.path.abspath(pos[1]))
@@ -713,7 +742,7 @@ def main():
         return
 
     if '--quiz' in flags:
-        return run_quiz(pos or [default_study()], int(vals.get('new', 20)))
+        return run_quiz(pos or [default_study()], number(vals.get('new', '20'), '--new'))
 
     if '--due' in flags:
         return show_due(pos or [default_study()])
