@@ -2337,8 +2337,8 @@ def agent_env(one_question=False):
         env['PATH'] = agent_shim() + os.pathsep + env.get('PATH', '')
     except OSError:
         pass  # the brief also gives the full path
-    # Qwen answers one chat at a time. pi waits an hour for its turn, but its context add-on (billion-context)
-    # gives up after 12 minutes and goes to the end of the line; it gets the same hour.
+    # Many chats ask Qwen. pi waits an hour for its turn, but its context add-on (billion-context) gives up
+    # after 12 minutes and goes to the end of the line; it gets the same hour.
     env.setdefault('BILI_UPSTREAM_TIMEOUT_MS', '3600000')
     if one_question:  # else the memory add-on asks Qwen for a summary after every single answer
         env.setdefault('PI_MEMORY_EXIT_SUMMARY', '0')
@@ -2358,12 +2358,13 @@ def qwen_line():
             return n if isinstance(n, dict) else {}
         except (OSError, ValueError):
             return {}
-    try:
-        pid = int(note(turn)['pid'])
-        os.kill(pid, 0)  # a note of a program that is gone says nothing
+    for place in (turn, f'{turn}.2', f'{turn}.3', f'{turn}.4'):  # a few chats can have a turn at the same time
+        try:
+            pid = int(note(place)['pid'])
+            os.kill(pid, 0)  # a note of a program that is gone says nothing
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
         return str(note(os.path.join(notes, f'{pid}.json')).get('who') or 'another chat')
-    except (KeyError, TypeError, ValueError, OSError):
-        pass
     try:
         files = sorted(os.listdir(notes))
     except OSError:
@@ -2378,8 +2379,8 @@ def qwen_line():
 def waiting_words(secs):
     """Why there is no word from Qwen yet, for the panel and for --print."""
     who = qwen_line()
-    return (f'No words yet after {secs} s. Qwen answers one chat at a time'
-            + (f', and {who} is asking too.' if who else ' and may be busy with another one.'))
+    return (f'No words yet after {secs} s. All chats share one Qwen'
+            + (f', and {who} is asking too.' if who else ', and it may be busy with another one.'))
 
 
 def failed_words(said):
@@ -2453,7 +2454,7 @@ def print_agent(argv, env):
         r.join(2)
     if stopped:
         tell(f'stopped after {int(time.time() - began)} s' + ('.' if words else
-             ' without an answer. Qwen answers one chat at a time, so a question can stand in line for minutes. '
+             ' without an answer. All chats share one Qwen, so a question can stand in line for minutes. '
              'That is no fault of pi or its add-ons; it needs more time.'))
         return 128 + stopped[0][0]
     if code or not words:

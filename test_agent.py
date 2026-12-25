@@ -40,7 +40,7 @@ PI = real_pi()
 
 
 class FakeModel:
-    """An OpenAI-style server with one place, as Qwen has. `mode` says what it does with a question:
+    """An OpenAI-style server. `mode` says what it does with a question:
     answer; wait (says nothing until the mode changes: others are in line); 502 (the engine is paused);
     empty (an answer without a word); cut (the line breaks after two words); tool (runs `true`, then 502)."""
 
@@ -164,14 +164,15 @@ class Panel(Pretend):
         self.model.mode = 'wait'
         self.write(os.path.join(self.rundir, 'orch-live', f'{os.getpid()}.json'),
                    json.dumps({'who': 'My Qwen in ~/study', 'kind': 'tool', 'at': 0}))
-        self.write(os.path.join(self.rundir, 'turn.lock'), json.dumps({'pid': os.getpid()}))
+        self.write(os.path.join(self.rundir, 'turn.lock'), json.dumps({'pid': 2 ** 22 + 1}))  # a program that is gone
+        self.write(os.path.join(self.rundir, 'turn.lock.2'), json.dumps({'pid': os.getpid()}))
         self.ask()
         self.panel.started -= 30  # as if pi had needed half a minute to start
         self.assertIn('still starting', self.panel.note())
         self.until(lambda: self.model.seen and self.panel.doing == 'waiting', 'the question reached the model')
         self.assertEqual(self.panel.note(), '')  # a short wait is not worth a word
         self.panel.since -= 95  # as if a minute and a half had passed
-        self.assertIn('No words yet after 95 s. Qwen answers one chat at a time, and My Qwen in ~/study is asking too.',
+        self.assertIn('No words yet after 95 s. All chats share one Qwen, and My Qwen in ~/study is asking too.',
                       self.panel.note())
         self.panel.drain()
         self.assertTrue(self.panel.busy())
@@ -300,7 +301,7 @@ class Print(Pretend):
         self.model.mode = 'wait'
         code, out, err = self.print_mode(limit=True)
         self.assertEqual((code, out), (143, ''))
-        self.assertIn('without an answer. Qwen answers one chat at a time', err)
+        self.assertIn('without an answer. All chats share one Qwen', err)
         self.assertNotIn('bili', err)
 
     def test_print_says_why_there_is_no_answer(self):
@@ -323,7 +324,7 @@ class Print(Pretend):
     def test_print_tells_every_minute_that_it_still_waits(self):
         code, out, err = self.pretend_pi('import time; time.sleep(2.5); print("hi")', speed=60)
         self.assertEqual((code, out), (0, 'hi\n'))
-        self.assertIn('mdv: No words yet after 60 s. Qwen answers one chat at a time and may be busy with another one. '
+        self.assertIn('mdv: No words yet after 60 s. All chats share one Qwen, and it may be busy with another one. '
                       'Still waiting.\n', err)
 
     def test_print_does_not_hide_a_silent_end(self):

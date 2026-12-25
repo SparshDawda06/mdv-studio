@@ -143,7 +143,7 @@ Before each session every `00_Plan/*.md` file is copied to
 
 `MDV_PI` picks the pi program (default `~/.local/bin/pi`, then `pi` on PATH).
 
-Qwen answers one chat at a time, so a question can stand in line for minutes. The agent waits up to
+All chats share one Qwen, so a question can stand in line for minutes. The agent waits up to
 an hour. With `--print` a line on stderr says every minute that it still waits, and says why when no
 answer comes. A time limit around it (`timeout 120 mdv --agent --print ...`) ends the wait, which is
 no fault of pi or its add-ons. The agent always uses its own pi settings (`~/.pi/agent`), also when
