@@ -307,6 +307,8 @@ class Desk(unittest.TestCase):
         self.write('01_Accountancy/notes/02_Goodwill.md', '# Goodwill\n## Super profit method\n')
         self.write('01_Accountancy/question_bank/02_Goodwill.md', '# Goodwill questions\n')
         self.write('01_Accountancy/question_bank/03_Admission.md', '# Admission questions\n')
+        os.makedirs(os.path.join(self.study, '01_Accountancy/question_bank/drills'))
+        self.write('01_Accountancy/question_bank/drills/03_Admission_Drill.md', '# Admission drill\n')
         self.write('04_Applied_Maths/notes/U3_Calculus/Ch06_Applications_of_Derivatives.md',
                    '# Applications of derivatives\n## Marginal cost\n')
         self.write('04_Applied_Maths/question_bank/01_Calculus.md', '# Calculus questions\n')
@@ -330,6 +332,7 @@ class Desk(unittest.TestCase):
         self.assertIn('Applied Maths - Calculus: First redo', out)
         self.assertIn('Redo 5 questions from 04_Applied_Maths/question_bank/01_Calculus.md', out)
         self.assertIn('2 chapters were guessed', out)
+        self.assertIn('01_Accountancy/question_bank/drills/03_Admission_Drill.md (also in study-desk Practice)', out)
         self.assertNotIn('2.', self.mdv('--mistakes', 'maths').stdout.split('Drills')[1])
         self.assertIn('Drills from these mistakes', self.mdv('--desk', '--print').stdout)
         # the log itself is not changed by the report

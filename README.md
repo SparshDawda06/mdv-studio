@@ -101,7 +101,8 @@ mistakes table, wrong answers in study-desk practice and past-paper questions th
 - drills, most urgent first, one per weak spot. A drill first asks for the redos that are due,
   then a set that fits the main type of mistake (concept: reread the notes and write the rule from
   memory; careless: slow redo with a check after each step; time: a timed set at board pace;
-  reading: underline the ask first). It names the real notes and question-bank files of that
+  reading: underline the ask first). It names the real notes and the chapter drill set in
+  `question_bank/drills/` (the same set study-desk Practice shows), or the question bank, of that
   chapter, and gives the `mdv --start` line to time it. A habit drill closes the list when one
   type leads.
 

@@ -1328,7 +1328,9 @@ def _chapter_files(subject):
                                     heads.update(_words(ln))
                     except OSError:
                         pass
-                    out.append((kind, p, set(_words(rel.replace('_', ' ').replace('/', ' '))), heads))
+                    # question_bank/drills/ holds the chapter drill sets (also in study-desk Practice)
+                    k = 'drill' if kind == 'question_bank' and rel.startswith('drills' + os.sep) else kind
+                    out.append((k, p, set(_words(rel.replace('_', ' ').replace('/', ' '))), heads))
     return out
 
 
@@ -1509,6 +1511,8 @@ def mistake_analysis(D, subject=None):
             bank = _best_file(files, 'question_bank', set(_words(ch)))
         notes = notes or _best_file(files, 'notes', words, need=2)
         bank = bank or _best_file(files, 'question_bank', words, need=2)
+        drill = (_best_file(files, 'drill', set(_words(ch))) if named else None) or \
+            _best_file(files, 'drill', words, need=2)
         place = ch if named else 'this subject'
         steps = []
         if due:
@@ -1518,13 +1522,14 @@ def mistake_analysis(D, subject=None):
                          '. Tick each one in MISTAKES.md when it comes out right.')
         steps.append(DRILL_TEXT.get(main, DRILL_TEXT['concept']).format(
             notes=rel(notes) or f'your {desk_name(s)} notes on {place}',
-            bank=rel(bank) or f'the {desk_name(s)} question bank on {place}'))
+            bank=(rel(drill) + ' (also in study-desk Practice)') if drill else
+            rel(bank) or f'the {desk_name(s)} question bank on {place}'))
         why = f'{len(es)} open {main if len(counts) == 1 else "/".join(sorted(counts))} mistake{"s" if len(es) != 1 else ""}'
         if due:
             why += f', {len(due)} redo{"s" if len(due) != 1 else ""} due'
         Dr.append({'subject': s if s != 'other' else '', 'chapter': ch if named else '', 'kind': main,
                    'why': why, 'do': ' Then: '.join(steps),
-                   'files': [p for p in (notes, bank, *[e['file'] for e in es if e.get('file')]) if p]})
+                   'files': [p for p in (notes, drill, bank, *[e['file'] for e in es if e.get('file')]) if p]})
     if leads:
         Dr.append({'subject': '', 'chapter': '', 'kind': 'habit', 'why': f'{top_c} of {n} are {top_t}',
                    'do': HABIT_TEXT[top_t], 'files': []})
@@ -1988,6 +1993,12 @@ def agent_context(backup):
         L.append(f'- study-desk export: made {made:%d %b %Y %H:%M}; last timed session in it: {last}.')
     mis = [m for m in D['mistakes'] if not m['fixed']]
     L.append(f'- Open mistakes: {len(mis)} ({sum(1 for m in mis if m["redo"] <= t.isoformat())} due for a redo).')
+    drills = mistake_analysis(D)['drills'] if D['mistakes'] or (D.get('export') or {}).get('tables', {}).get('mistakes') else []
+    for i, d in enumerate(drills[:2], 1):
+        where = ' - '.join(x for x in (desk_name(d['subject']) if d['subject'] else '', d['chapter']) if x)
+        L.append(f'- Drill {i} from mistakes ({d["why"]}): {where + ": " if where else ""}{d["do"][:220]}')
+    if drills:
+        L.append('- `mdv --mistakes` has all patterns and drills.')
     return '\n'.join(L) + '\n'
 
 
