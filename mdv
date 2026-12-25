@@ -1320,7 +1320,7 @@ def tick_chapter(subject, what, said, done=True):
     groups = read_status().get(subject, [])
     if not groups:
         sys.exit(f'mdv: no {desk_name(subject)} section with chapter groups in {status_path()}')
-    if what.strip().isdigit():
+    if what.strip().isdecimal():  # not isdigit: that lets ² through, and int() refuses it
         n = int(what)
         if not 1 <= n <= len(groups):
             sys.exit(f'mdv: {desk_name(subject)} has groups 1 to {len(groups)}')

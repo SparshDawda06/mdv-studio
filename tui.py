@@ -216,9 +216,17 @@ def days_text(days):
 CACHE = {}
 
 
+def notes_signature():
+    """The study notes and their edit times, looked at every two seconds at most."""
+    if time.time() - CACHE.get('notes_at', 0) > 2:
+        CACHE['notes'] = mdv.signature(mdv.default_study())
+        CACHE['notes_at'] = time.time()
+    return CACHE['notes']
+
+
 def data():
-    """The desk data, cached until one of its inputs changes."""
-    sig = mdv.desk_inputs()
+    """The desk data, cached until one of its inputs, a note (flashcards live there) or the day changes."""
+    sig = (mdv.desk_inputs(), notes_signature(), mdv.today())
     if CACHE.get('sig') != sig:
         CACHE['sig'] = sig
         CACHE['D'] = mdv.desk_data()
@@ -239,6 +247,27 @@ def today_minutes(D, tstr):
     return per
 
 
+def running_block(D):
+    """The running timer, or None when there is none or the timer file is damaged."""
+    run = D['timer'].get('running')
+    try:
+        datetime.datetime.fromisoformat(run['start'])
+        if run.get('until'):
+            datetime.datetime.fromisoformat(run['until'])
+        return run if run.get('kind') == 'break' or run['subject'] else None
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None
+
+
+def live_minutes(run, at):
+    """Minutes the running block adds to today: only its part since midnight, and never past
+    the planned end of a pomodoro whose window was closed."""
+    if not run or run.get('kind') == 'break':
+        return 0
+    start = max(datetime.datetime.fromisoformat(run['start']), datetime.datetime.combine(at.date(), datetime.time()))
+    return max(0, (mdv.block_end(run, at) - start).total_seconds() / 60)
+
+
 def stopwatch_rows(run, at):
     """The live stopwatch: hours, minutes and seconds since the timer started."""
     start = datetime.datetime.fromisoformat(run['start'])
@@ -252,9 +281,13 @@ def stopwatch_rows(run, at):
             pass
         return [[('  ON A BREAK  ', 'key'), (f'  since {start:%H:%M}', 'due'),
                  (f', until {end[11:16]}' if end else '', 'due'), (left, 'due')]]
-    secs = max(0, int((at - start).total_seconds()))
+    end = mdv.block_end(run, at)
+    secs = max(0, int((end - start).total_seconds()))
     clock = f'{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}'
     topic = f' - {run["topic"]}' if run.get('topic') else ''
+    if end < at:  # the pomodoro window was closed before the block was logged
+        return [[('  ENDED  ', 'key'), ('  ' + mdv.desk_name(run['subject']) + topic, 'due'),
+                 (f'   pomodoro {start:%H:%M} to {end:%H:%M}, not logged yet · x logs it', 'due')]]
     how = 'POMODORO' if run.get('kind') == 'pomo' else 'RUNNING'
     return [[(f'  {how}  ', 'tabon'), ('  ' + mdv.desk_name(run['subject']) + topic, 'run'),
              ('   ' + clock, 'run'), (f'   since {start:%H:%M} · {secs // 60} min so far · x stops', 'dim')]]
@@ -264,16 +297,16 @@ def study_rows(D, at):
     t = at.date()
     tstr = t.isoformat()
     L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website'), '']
-    run = D['timer'].get('running')
+    run = running_block(D)
     if run:
         L += stopwatch_rows(run, at)
     else:
         L.append([('No timer running. ', 'dim'), ('Press 1 to 5 to start a subject.', 'dim')])
     per = today_minutes(D, tstr)
     live = dict(per)
-    if run and run.get('kind') != 'break' and run.get('subject'):
-        mins = (at - datetime.datetime.fromisoformat(run['start'])).total_seconds() / 60
-        live[run['subject']] = live.get(run['subject'], 0) + max(0, mins)
+    mins = live_minutes(run, at)
+    if mins:
+        live[run['subject']] = live.get(run['subject'], 0) + mins
     tot = sum(live.values())
     L.append([('Studied today: ', 'dim')] + (
         [(', '.join(f'{mdv.desk_name(k)} {mdv.hm(v)}' for k, v in sorted(live.items())), ''),
@@ -389,14 +422,11 @@ def history_rows(D, at):
     for s in D['timer']['sessions']:
         per_day.setdefault(s.get('day', ''), {})[s['subject']] = \
             per_day.get(s.get('day', ''), {}).get(s['subject'], 0) + mdv.session_minutes(s)
-    run = D['timer'].get('running')
-    live = 0
-    if run and run.get('kind') != 'break' and run.get('subject'):  # the running timer counts, as on Study
-        start = datetime.datetime.fromisoformat(run['start'])
-        live = max(0, (at - max(start, datetime.datetime.combine(at.date(), datetime.time()))).total_seconds() / 60)
-        if live:
-            today = per_day.setdefault(at.date().isoformat(), {})
-            today[run['subject']] = today.get(run['subject'], 0) + live
+    run = running_block(D)
+    live = live_minutes(run, at)
+    if live:  # the running timer counts, as on Study
+        today = per_day.setdefault(at.date().isoformat(), {})
+        today[run['subject']] = today.get(run['subject'], 0) + live
     days = sorted(d for d in per_day if d)[-7:]
     if not days:
         L.append([('No study days recorded yet.', 'dim')])
@@ -497,10 +527,14 @@ def act(state, fn, *a, pick=None, **k):
     try:
         out, result = captured(fn, *a, **k)
     except SystemExit as e:
-        state['msg'] = one_line(e.code) or 'refused.'
+        # the first line says what is wrong; a list of groups after it cannot fit one line
+        state['msg'] = one_line(str(e.code or '').split('\n')[0].rstrip(':')) or 'refused.'
         return None
     except OSError as e:
         state['msg'] = one_line(f'mdv: {e}')
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError) as e:  # a damaged data file
+        state['msg'] = one_line(f'mdv: a data file is damaged ({type(e).__name__}: {e}). Nothing changed.')
         return None
     state['msg'] = one_line(pick(out) if pick else out) or 'done.'
     return result
@@ -582,7 +616,8 @@ class Agent:
         self.started = 0.0
 
     def busy(self):
-        return self.proc is not None and self.proc.poll() is None
+        """True until the last words of the answer are in the transcript, not only until pi exits."""
+        return self.proc is not None
 
     def new_chat(self):
         self.stop()
@@ -627,7 +662,7 @@ class Agent:
         os.makedirs(self.SESSION_DIR, exist_ok=True)
         self.log.append(['you', question])
         self.log.append(['ai', ''])
-        self.err = []
+        self.err = err = []
         try:
             self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -636,11 +671,13 @@ class Agent:
             self.log.append(['err', f'could not start pi: {e}'])
             return None
         self.started = time.time()
-        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
-        threading.Thread(target=self._read_err, args=(self.proc,), daemon=True).start()
+        errors = threading.Thread(target=self._read_err, args=(self.proc, err), daemon=True)
+        errors.start()
+        threading.Thread(target=self._read, args=(self.proc, errors), daemon=True).start()
         return None
 
-    def _read(self, proc):
+    def _read(self, proc, errors):
+        # each event carries its process, so drain() can drop what a stopped run still says
         for raw in proc.stdout:
             try:
                 e = json.loads(raw)
@@ -650,31 +687,34 @@ class Agent:
             if t == 'message_update':
                 a = e.get('assistantMessageEvent') or {}
                 if a.get('type') == 'text_delta':
-                    self.q.put(('text', a.get('delta', '')))
+                    self.q.put((proc, 'text', a.get('delta', '')))
             elif t == 'tool_execution_start':
                 args = e.get('args') or {}
                 what = args.get('command') or args.get('path') or args.get('file_path') or ''
-                self.q.put(('tool', f'{e.get("toolName", "tool")}: {" ".join(str(what).split())[:120]}'))
+                self.q.put((proc, 'tool', f'{e.get("toolName", "tool")}: {" ".join(str(what).split())[:120]}'))
             elif t == 'turn_start':
-                self.q.put(('turn', ''))
+                self.q.put((proc, 'turn', ''))
         proc.wait()
-        self.q.put(('done', proc.returncode))
+        errors.join(1)  # so the error text is there before the transcript shows it
+        self.q.put((proc, 'done', proc.returncode))
 
-    def _read_err(self, proc):
+    def _read_err(self, proc, err):
         for raw in proc.stderr:
             line = raw.decode('utf-8', 'replace').rstrip()
             if line and 'creating a new session' not in line:
-                self.err.append(line)
-                del self.err[:-20]
+                err.append(line)
+                del err[:-20]
 
     def drain(self):
         """Move streamed events into the transcript. True when something changed."""
         changed = False
         while True:
             try:
-                kind, val = self.q.get_nowait()
+                proc, kind, val = self.q.get_nowait()
             except queue.Empty:
                 return changed
+            if proc is not self.proc:
+                continue  # a stopped run: its late words belong to no conversation
             changed = True
             if kind == 'text':
                 if not self.log or self.log[-1][0] != 'ai':
@@ -699,6 +739,9 @@ class Agent:
                 os.killpg(self.proc.pid, signal.SIGTERM)
             except OSError:
                 pass
+            self.proc = None
+            if self.log and self.log[-1] == ['ai', '']:
+                self.log.pop()
             self.log.append(['info', 'Stopped.'])
 
 
@@ -752,6 +795,19 @@ def loop(stdscr):
     state = STATE
 
     def rows():
+        """The current tab. A damaged data file shows as a line here, it must not close the TUI."""
+        try:
+            return tab_rows()
+        except Exception as e:
+            if TABS[state['tab']] == 'Library':
+                state['lib'] = ([], [])
+            return [head(TABS[state['tab']]), '',
+                    [('This tab cannot be shown: a data file is damaged.', 'late')],
+                    [(one_line(f'{type(e).__name__}: {e}'), 'dim')], '',
+                    [('Files: ' + mdv.desk_dir().replace(os.path.expanduser('~'), '~', 1) + ' and '
+                      + mdv.plan_dir().replace(os.path.expanduser('~'), '~', 1), 'dim')]]
+
+    def tab_rows():
         D, cards, srs = data()
         at = mdv.now()
         tab = TABS[state['tab']]
@@ -817,11 +873,14 @@ def loop(stdscr):
                 pieces.append(('' if cut == 2 else ' ', 'bar'))
             if sum(len(t) for t, _ in pieces) <= w:
                 break
-        run = data()[0]['timer'].get('running')
+        try:
+            run = running_block(data()[0])
+        except Exception:  # rows() shows what is wrong
+            run = None
         at = mdv.now()
         right, rstyle = f'{at:%H:%M:%S} ', 'foot'
         if run and run.get('kind') != 'break':
-            secs = max(0, int((at - datetime.datetime.fromisoformat(run['start'])).total_seconds()))
+            secs = max(0, int((mdv.block_end(run, at) - datetime.datetime.fromisoformat(run['start'])).total_seconds()))
             right = (f'{mdv.desk_name(run["subject"])} {secs // 3600:d}:{secs % 3600 // 60:02d}:'
                      f'{secs % 60:02d}   ' + right)
             rstyle = 'brand'
@@ -1036,7 +1095,8 @@ def loop(stdscr):
                 state['top'] = max(0, state['top'] - page)
         elif k in (ord('g'), curses.KEY_HOME):
             state['top'] = 0
-            state['lib_at'] = 0
+            if lib:
+                state['lib_at'] = 0
         elif k in (ord('G'), curses.KEY_END):
             state['top'] = n  # draw() pulls it back to the last full page
             if lib:
@@ -1077,7 +1137,7 @@ def _tab_key(stdscr, state, k):
     if tab == 'Study':
         if k in range(ord('1'), ord('5') + 1):
             key = mdv.SUBJECT_ORDER[k - ord('1')]
-            run = data()[0]['timer'].get('running') or {}
+            run = running_block(data()[0]) or {}
             note = ''
             if run.get('subject') == key and run.get('kind') != 'break':
                 note = f' (restarts the running {mdv.desk_name(key)} timer)'
@@ -1088,11 +1148,11 @@ def _tab_key(stdscr, state, k):
         elif k == ord('x'):
             act(state, mdv.timer_stop)
         elif k == ord('p'):
-            run = data()[0]['timer'].get('running') or {}
+            run = running_block(data()[0]) or {}
             here = run.get('subject') if run.get('subject') in mdv.SUBJECT_ORDER else mdv.SUBJECT_ORDER[0]
             said = ask(stdscr, f'pomodoro subject, 1-5 or a name (Enter for {mdv.desk_name(here)}):')
             try:
-                if said.isdigit() and 1 <= int(said) <= len(mdv.SUBJECT_ORDER):
+                if said.isdecimal() and 1 <= int(said) <= len(mdv.SUBJECT_ORDER):
                     return ('pomo', mdv.SUBJECT_ORDER[int(said) - 1])
                 return ('pomo', mdv.subject_key(said) if said else here)
             except SystemExit as e:
@@ -1113,6 +1173,9 @@ def _tab_key(stdscr, state, k):
                 state['msg'] = one_line(e.code)
                 return None
             num = ask(stdscr, f'{mdv.desk_name(key)} group number (or words from its name):')
+            if not num:
+                state['msg'] = 'No group given. Nothing was ticked.'
+                return None
             said = ask(stdscr, 'what did you say? (your own words):')
             if not said:
                 state['msg'] = 'A tick needs your own words about what you finished. Nothing was ticked.'
