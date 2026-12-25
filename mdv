@@ -1513,6 +1513,8 @@ def export_minutes(tabs):
             k = (r.get('day_date') or '', r.get('subject') or 'other')
             out[k] = out.get(k, 0) + (r['end_ms'] - r['start_ms']) / 60000.0
     for r in tabs.get('manual_entries', {}).get('rows', []):
+        if '[mdv-pc ' in (r.get('note') or ''):
+            continue    # sent from this PC's mdv timer by study/_tools/sync_study_desk.py: already counted locally
         k = (r.get('day_date') or '', r.get('subject') or 'other')
         out[k] = out.get(k, 0) + float(r.get('minutes') or 0)
     return out

@@ -275,6 +275,22 @@ class Desk(unittest.TestCase):
         self.assertIn('Main work: The rest of Applied Maths (Track B)', out)
         self.assertIn('Applied Maths group 1: Calculus (15)', out)
 
+    def test_desk_does_not_count_pc_time_twice(self):
+        """Time the PC sync sent to the website comes back in the export; it must not be added again."""
+        self.write('09_Study_Desk_Data/mdv_timer.json', json.dumps({'sessions': [
+            {'id': 2, 'day': '2026-12-25', 'subject': 'eco', 'topic': '', 'start': '2026-12-25T08:00:00',
+             'end': '2026-12-25T08:45:00', 'minutes': 45.0, 'kind': 'timer'}]}))
+        path = os.path.join(self.study, '09_Study_Desk_Data', 'study_desk_export.json')
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        data['tables']['manual_entries'] = {'rows': [
+            {'day_date': '2026-12-25', 'subject': 'eco', 'minutes': 45.0,
+             'note': 'From the PC (timed in mdv, 08:00 to 08:45). [mdv-pc 2026-12-25 #2 08:45]'},
+            {'day_date': '2026-12-25', 'subject': 'bst', 'minutes': 30.0, 'note': 'tuition'}]}
+        self.write('09_Study_Desk_Data/study_desk_export.json', json.dumps(data))
+        out = self.mdv('--desk', '--print').stdout
+        self.assertIn('Studied today: 1 h 15 min (Economics 45 min, Business Studies 30 min)', out)
+
     def test_desk_says_when_the_export_is_stale_or_missing(self):
         path = os.path.join(self.study, '09_Study_Desk_Data', 'study_desk_export.json')
         made = time.mktime((2026, 12, 22, 9, 0, 0, 0, 0, -1))  # 3 days before MDV_NOW
