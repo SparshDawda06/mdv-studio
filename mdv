@@ -11,6 +11,7 @@
     mdv --pomo SUBJ [topic] pomodoro blocks with breaks (--work 50 --break 10 --rounds 4)
     mdv --log SUBJ MIN      log study that was not timed
     mdv --mistake SUBJ TYPE TEXT   add a line to 00_Plan/MISTAKES.md (redo in 3 days)
+    mdv --chapters [SUBJ]   list the chapter groups in 02_STATUS.md with their numbers
     mdv --tick-chapter SUBJ N --said "..."   tick one group in 02_STATUS.md (Sparsh's word only)
     mdv --agent [message]   the study agent (pi on local qwen4) that can run all of the above
     mdv --toggle SRC LINE   tick or untick the `- [ ]` item on SRC line LINE
@@ -706,6 +707,7 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
        mdv --log SUBJECT MINUTES [topic]
        mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]
+       mdv --chapters [SUBJECT]
        mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"
        mdv --agent [--print] [--dry-run] [message]
 """
@@ -1220,6 +1222,19 @@ def add_mistake(subject, mtype, text, chapter=''):
     write_atomic(path, body + line + '\n')
     refresh_desk_quietly()
     print(f'Added to {path}:\n{line}')
+
+
+def list_chapters(subject=None):
+    """Read-only: every chapter group with its number, per subject."""
+    status = read_status()
+    keys = [subject] if subject else [k for k in SUBJECT_ORDER if k in status]
+    if not any(status.get(k) for k in keys):
+        sys.exit(f'mdv: no chapter groups found in {status_path()}')
+    for k in keys:
+        g = status.get(k, [])
+        print(f'{desk_name(k)} ({k}): {sum(1 for x in g if x["done"])} of {len(g)} ticked')
+        for i, x in enumerate(g, 1):
+            print(f'  {i}. [{"x" if x["done"] else " "}] {x["text"]}')
 
 
 def tick_chapter(subject, what, said, done=True):
@@ -1756,6 +1771,9 @@ def main():
                      f'       TYPE is one of: {", ".join(MISTAKE_TYPES)}')
         return add_mistake(subject_key(pos[0], allow_other=False), pos[1].lower(), ' '.join(pos[2:]),
                            vals.get('chapter', ''))
+
+    if '--chapters' in flags:
+        return list_chapters(subject_key(pos[0], allow_other=False) if pos else None)
 
     if '--tick-chapter' in flags or '--untick-chapter' in flags:
         if len(pos) < 2:

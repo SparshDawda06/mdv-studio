@@ -39,6 +39,7 @@ They are tested and change one thing at a time. Prefer them over editing those f
 | What is running, time today | `mdv --timer` |
 | Log study that was not timed | `mdv --log SUBJECT MINUTES [topic]` |
 | Log a mistake | `mdv --mistake SUBJECT TYPE "what went wrong" --chapter "Chapter"` |
+| List chapter groups with their numbers (read only) | `mdv --chapters [SUBJECT]` |
 | Tick a finished chapter group | `mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "Sparsh's exact words"` |
 | Untick a group | `mdv --untick-chapter SUBJECT NUMBER_OR_TEXT --said "Sparsh's exact words"` |
 | Flashcards due | `mdv --due` |
@@ -52,8 +53,9 @@ Do not start a pomodoro (`mdv --pomo`) yourself: it runs in the foreground. Tell
 1. **Ticking chapters.** Tick a group in 02_STATUS.md only when Sparsh says in this chat that it is
    finished. "Finished" means the four steps in 06_ROUTE.md: read it, solved the book questions, solved
    its sample-paper and board-paper questions, did "Prove it". If Sparsh only says "I studied" or
-   "I did some of", do not tick; log the time instead. If it is unclear which group, show the groups
-   (`mdv --tick-chapter SUBJECT x --said x` lists them) and ask. Always use `mdv --tick-chapter` with
+   "I did some of", do not tick; log the time instead. If it is unclear which group, list the groups
+   with `mdv --chapters SUBJECT` (it only reads) and ask. Never run `--tick-chapter` just to see the
+   list: it ticks when the text matches one group. Always use `mdv --tick-chapter` with
    `--said` quoting Sparsh's own words. Never tick by editing the file, and never use study-desk's
    `tick_status` tool: it changes a different copy of the file on the Mac.
 2. **Time.** Log exactly the minutes Sparsh says. If the number is unclear (for example "40 minutes,

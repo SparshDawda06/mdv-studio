@@ -78,6 +78,7 @@ shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
 | Pomodoro blocks with breaks | `mdv --pomo accounts --work 50 --break 10 --rounds 3` |
 | Log time you did not time | `mdv --log eco 40 Money and banking` |
 | Log a mistake (redo in 3 days) | `mdv --mistake accounts concept "what went wrong" --chapter Goodwill` |
+| List chapter groups and numbers | `mdv --chapters accounts` |
 | Tick a finished chapter group | `mdv --tick-chapter accounts 2 --said "I finished Goodwill"` |
 
 Subjects: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time). Mistake types:
@@ -161,6 +162,7 @@ mdv --start SUBJECT [topic] | --stop | --timer
 mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
 mdv --log SUBJECT MINUTES [topic]
 mdv --mistake SUBJECT TYPE "text" [--chapter NAME]
+mdv --chapters [SUBJECT]    list chapter groups (read only)
 mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "..."   (and --untick-chapter)
 mdv --agent [--print] [--dry-run] [message]
 ```

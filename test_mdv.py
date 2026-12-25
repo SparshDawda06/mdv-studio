@@ -339,11 +339,22 @@ class Desk(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(backups, os.listdir(backups)[0]))),
                          ['02_STATUS.md', '07_COMPLETION_PLAN.md'])
 
+    def test_chapters_lists_without_changing_anything(self):
+        before = self.read('00_Plan/02_STATUS.md')
+        out = self.mdv('--chapters', 'accounts').stdout
+        self.assertIn('Accountancy (accounts): 1 of 4 ticked', out)
+        self.assertIn('  2. [ ] Goodwill', out)
+        self.assertIn('Applied Maths (maths): 0 of 2 ticked', self.mdv('--chapters').stdout)
+        self.assertEqual(self.read('00_Plan/02_STATUS.md'), before)
+        self.assertFalse(os.path.exists(os.path.join(self.study, '00_Plan', 'TICK_LOG.md')))
+
     def test_agent_brief_keeps_the_rules(self):
         with open(os.path.join(os.path.dirname(MDV), 'agent', 'STUDY_AGENT.md'), encoding='utf-8') as f:
             brief = f.read()
-        for rule in ('--tick-chapter', '--said', 'tick_status', 'force: true', 'No emojis', '~/study-desk'):
+        for rule in ('--tick-chapter', '--said', 'tick_status', 'force: true', 'No emojis', '~/study-desk',
+                     'mdv --chapters'):
             self.assertIn(rule, brief)
+        self.assertNotIn('--said x', brief)  # listing must never go through a real tick
         self.assertFalse([c for c in brief if ord(c) >= 0x1F000], 'no emojis in the brief')
 
 
