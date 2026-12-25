@@ -392,14 +392,27 @@ class Desk(unittest.TestCase):
         self.assertNotIn('Warning', self.mdv('--stop', now='2026-12-25T15:00:00').stdout)
 
     def test_pomodoro_leaves_a_timer_started_elsewhere_alone(self):
+        # The pomodoro gets a clock of its own: its first wait lasts exactly as long as the other window needs
+        # to start a timer, and then the 50 minutes are up. So the speed of the PC does not matter.
+        pomo = '''if 1:
+            import runpy, subprocess, sys, time
+            clock, ahead = time.time, 0
+            def wait(seconds):
+                global ahead
+                if not ahead:
+                    subprocess.run([sys.executable, sys.argv[0], '--start', 'maths'], check=True, capture_output=True)
+                ahead += 3600
+            time.time, time.sleep = (lambda: clock() + ahead), wait
+            sys.argv = sys.argv[1:]
+            runpy.run_path(sys.argv[0], run_name='__main__')'''
         env = dict(self.env)
         env.pop('MDV_NOW')
-        p = subprocess.Popen([sys.executable, MDV, '--pomo', 'bst', '--work', '0.03', '--break', '0.01',
-                              '--rounds', '2'], env=env, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
-        time.sleep(0.8)
-        subprocess.run([sys.executable, MDV, '--start', 'maths'], env=env, capture_output=True, timeout=30)
-        out, _ = p.communicate(timeout=60)
-        self.assertIn('changed in another window', out)
+        r = subprocess.run([sys.executable, '-c', pomo, MDV, '--pomo', 'bst', '--work', '50', '--rounds', '2'], env=env,
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Block 1/2', r.stdout)
+        self.assertIn('changed in another window', r.stdout)
+        self.assertNotIn('Block 2/2', r.stdout)
         run = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['running']
         self.assertEqual((run['subject'], run['kind']), ('maths', 'timer'))
 
