@@ -412,6 +412,12 @@ def board_rows(D, at):
     L.append([(f'  Exams {nd(B["first"])} to {nd(B["last"])}', 'dim')]
              + ([(f' · about {B["hours_left"]:g} h of chapters left at {B["budget"]:g} h a day', 'dim')]
                 if B['hours_left'] else []))
+    now_s = next((s for s in B['by_exam'] if s['state'] in ('on track', 'behind')), None)
+    if now_s and now_s['need_h'] is not None:
+        real = B['week_hours_per_day']
+        L.append([('  Timed in the last 7 days: ', 'dim'),
+                  (f'{mdv.hm(B["week_minutes"])} ({real:.1f} h a day)', 'ok' if real >= now_s['need_h'] else 'due'),
+                  (f' · {now_s["name"]} needs {now_s["need_h"]:.1f}', 'dim')])
     L += ['', head('Exams', 'date, days left, days since the exam before'), '']
     for s in B['by_exam']:
         d = s['to_exam']

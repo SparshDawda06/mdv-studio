@@ -236,6 +236,9 @@ class Desk(unittest.TestCase):
         self.assertIn('0.8 h a day keeps it on time', out)  # 9 h for 3 groups left, over 25 Dec..4 Jan
         self.assertIn('next paper Sat 2 Jan 2027 (8 days): MOCK_01', out)
         self.assertIn('About 15 hours of chapter study are left', out)  # 6 h + 9 h
+        self.assertIn('you timed 0 min in all (0.0 hours a day); Accountancy needs 0.8 hours a day. Time every block', out)
+        self.mdv('--log', 'accounts', '120', today='2026-12-24', now='2026-12-24T20:00:00')
+        self.assertIn('you timed 2 h 00 min in all (0.3 hours a day)', self.countdown('2026-12-25'))
         top = self.mdv('--desk', '--print').stdout.split('Right now')[0]
         self.assertIn('Accountancy board exam in 60 days (Tue 23 Feb 2027), on track.', top)
 

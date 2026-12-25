@@ -1101,10 +1101,14 @@ def board(D, t=None):
     for s in order:
         s['gap'] = (s['exam'] - prev).days if prev else None
         prev = s['exam']
+    # what was really studied: the last 7 days before today, study-desk plus this PC
+    week = {(t - datetime.timedelta(days=i)).isoformat() for i in range(1, 8)}
+    mins = sum(v for (day, _), v in export_minutes((D.get('export') or {}).get('tables', {})).items() if day in week)
+    mins += sum(session_minutes(x) for x in (D.get('timer') or {}).get('sessions', []) if x.get('day') in week)
     upcoming = [s for s in order if s['to_exam'] >= 0]
     return {'today': t, 'subjects': subs, 'by_exam': order, 'next': upcoming[0] if upcoming else None,
             'first': order[0]['exam'] if order else None, 'last': order[-1]['exam'] if order else None,
-            'budget': budget, 'warnings': warnings,
+            'budget': budget, 'warnings': warnings, 'week_hours_per_day': round(mins / 60 / 7, 1), 'week_minutes': mins,
             'hours_left': sum(s['hours_left'] or 0 for s in subs if s['state'] != 'over'),
             'source': 'plan' if plan.get('exam') else 'study-desk' if web else None}
 
@@ -1484,6 +1488,12 @@ def board_markdown(B, base=None):
              + (f'. About {B["hours_left"]:g} hours of chapter study are left, at {B["budget"]:g} hours a day in the plan.'
                 if B['hours_left'] else '.'))
     short = (lambda d: f'{d:%a} {d.day} {d:%b}' if d else '-')
+    now_s = next((s for s in B['by_exam'] if s['state'] in ('on track', 'behind')), None)
+    if now_s and now_s['need_h'] is not None:
+        real = B['week_hours_per_day']
+        L.append(f'In the last 7 days you timed {hm(B["week_minutes"])} in all ({real:.1f} hours a day); '
+                 f'{now_s["name"]} needs {now_s["need_h"]:.1f} hours a day.'
+                 + (' Time every block (`mdv --start`), or the pace numbers here cannot help you.' if real < now_s['need_h'] else ''))
     L += ['', '| Subject | Exam | Countdown | Groups left | Finish by | Status |', '|---|---|---|---|---|---|']
     for s in B['by_exam']:
         fin = s['finish']
