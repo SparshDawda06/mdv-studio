@@ -36,6 +36,7 @@ import sys
 import textwrap
 import threading
 import time
+import unicodedata
 import uuid
 import datetime
 
@@ -155,25 +156,61 @@ def plain(row):
     return row if isinstance(row, str) else ''.join(t for t, _ in row)
 
 
+def safe(text):
+    """Text curses can draw: tabs and control codes become spaces, broken file-name bytes a ?."""
+    if text.isascii() and text.isprintable():
+        return text
+    text = text.encode('utf-8', 'replace').decode('utf-8')
+    return ''.join(' ' if unicodedata.category(c) == 'Cc' else c for c in text)
+
+
+def cells(text):
+    """Screen columns a text takes: emoji and Chinese letters take two, joined accents none."""
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.category(c) in ('Mn', 'Me', 'Cf') else
+               2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+
+def cut_cells(text, width):
+    """The start of a text that fits in this many columns."""
+    if cells(text) <= width:
+        return text
+    n = 0
+    while n < len(text) and cells(text[:n + 1]) <= width:
+        n += 1
+    return text[:n]
+
+
+def tail_cells(text, width):
+    """The end of a text that fits in this many columns (what you are typing)."""
+    while text and cells(text) > width:
+        text = text[1:]
+    return text
+
+
 def put(win, y, x, row, width, fill=None):
     """Draw one row of pieces at (y, x), cut to width. fill pads the rest in that style."""
     if width <= 0:
         return
     pieces = [(row, '')] if isinstance(row, str) else row
-    cut = sum(len(t) for t, _ in pieces) > width  # a cut row ends in … so it does not look whole
+    pieces = [(safe(t), style) for t, style in pieces]
+    cut = sum(cells(t) for t, _ in pieces) > width  # a cut row ends in … so it does not look whole
     used = 0
     for text, style in pieces:
         if used >= width:
             break
-        text = text[:width - used]
-        if cut and used + len(text) == width and text.strip():
-            text = text[:-1] + '…'
-
+        whole, text = text, cut_cells(text, width - used)
+        if cut and text.strip() and (text != whole or used + cells(text) == width):
+            text = cut_cells(text, width - used - 1) + '…'
+            pieces = None  # nothing fits after the …
         try:
             win.addstr(y, x + used, text, ATTR.get(style, 0))
         except curses.error:
             pass  # writing the very last cell of the screen raises; the text is drawn
-        used += len(text)
+        used += cells(text)
+        if pieces is None:
+            break
     if fill is not None and used < width:
         try:
             win.addstr(y, x + used, ' ' * (width - used), ATTR.get(fill, 0))
@@ -528,7 +565,7 @@ def act(state, fn, *a, pick=None, **k):
         out, result = captured(fn, *a, **k)
     except SystemExit as e:
         # the first line says what is wrong; a list of groups after it cannot fit one line
-        state['msg'] = one_line(str(e.code or '').split('\n')[0].rstrip(':')) or 'refused.'
+        state['msg'] = one_line(str(e.code or '').split('\n')[0].rstrip(':').removesuffix('. Groups')) or 'refused.'
         return None
     except OSError as e:
         state['msg'] = one_line(f'mdv: {e}')
@@ -544,6 +581,13 @@ class Cancel(Exception):
     """Esc in a question: the action stops and nothing changes."""
 
 
+def move_cursor(stdscr, y, x):
+    try:
+        stdscr.move(max(0, y), max(0, x))
+    except curses.error:
+        pass  # the window is too small to show it
+
+
 def ask(stdscr, label):
     """A one-line question at the bottom. Enter answers, Esc cancels (raises Cancel).
     The live redraw pauses meanwhile."""
@@ -557,11 +601,11 @@ def ask(stdscr, label):
         while True:
             label = full if len(full) <= w - 21 else full[:max(0, w - 23)] + '… '  # keep room to type
             room = max(1, w - 1 - len(label))
-            shown = text[-room:]
+            shown = tail_cells(text, room)
             put(stdscr, h - 2, 0, [(label, 'msg'), (shown, 'sel')], w - 1, fill='sel')
             put(stdscr, h - 1, 0, [(' Enter', 'fkey'), (' answers   ', 'foot'), ('Esc', 'fkey'),
                                    (' cancels', 'foot')], w, fill='bar')
-            stdscr.move(h - 2, min(w - 2, len(label) + len(shown)))
+            move_cursor(stdscr, h - 2, min(w - 2, cells(label) + cells(shown)))
             stdscr.refresh()
             try:
                 k = stdscr.get_wch()
@@ -763,7 +807,11 @@ def panel_lines(width):
             text = text.strip('\n')
         paras = (label + text).split('\n') if text or label else ['']
         for p in paras:
-            wrapped = textwrap.wrap(p, width, subsequent_indent='  ' if kind == 'tool' else '') or ['']
+            indent = '  ' if kind == 'tool' and width > 2 else ''
+            for n in range(max(1, width), 0, -1):  # narrower when emoji make a line too wide
+                wrapped = textwrap.wrap(p, n, subsequent_indent=indent if n > 2 else '') or ['']
+                if all(cells(x) <= width for x in wrapped):
+                    break
             out += [(x, kind) for x in wrapped]
         out.append(('', 'gap'))
     return out
@@ -835,7 +883,7 @@ def loop(stdscr):
         for y in range(1, h - 1):
             put(stdscr, y, x, [('│', 'rule')], w, fill='panel')
         x += 2
-        w -= 3
+        w = max(1, w - 3)
         busy = AGENT.busy()
         dots = '.' * (int(time.time() * 2) % 4)
         status = (f'thinking {int(time.time() - AGENT.started)}s{dots}' if busy else 'ready')
@@ -857,9 +905,9 @@ def loop(stdscr):
         if state['pscroll']:
             put(stdscr, bottom + 1, x, [(f'-- {state["pscroll"]} lines below, ] scrolls down --', 'pdim')], w)
         if state['typing']:
-            shown = ('> ' + state['input'])[-(w - 1):]
+            shown = tail_cells('> ' + state['input'], w - 1)
             put(stdscr, h - 2, x, [(shown, 'sel')], w, fill='sel')
-            return (h - 2, x + len(shown))
+            return (h - 2, x + cells(shown))
         hint = 'answering... (K stops)' if busy else 'i or Enter to ask a question'
         if busy and time.time() - AGENT.started > 60 and AGENT.log and AGENT.log[-1] == ['ai', '']:
             hint = 'no words yet: the local model may be busy with other work. K stops.'
@@ -945,7 +993,7 @@ def loop(stdscr):
             foot_bar(FOOT[TABS[state['tab']]], h, w)
         if cursor:
             curses.curs_set(1)
-            stdscr.move(*cursor)
+            move_cursor(stdscr, *cursor)
         else:
             curses.curs_set(0)
         stdscr.refresh()
@@ -1213,9 +1261,12 @@ def _tab_key(stdscr, state, k):
             except SystemExit as e:
                 state['msg'] = one_line(e.code)
                 return None
-            mtype = ask(stdscr, 'type (concept, careless, time, reading):')
+            mtype = ask(stdscr, f'type ({", ".join(mdv.MISTAKE_TYPES)}):').lower()
+            if mtype not in mdv.MISTAKE_TYPES:  # said now, not after you typed the whole mistake
+                state['msg'] = f'The type must be one of: {", ".join(mdv.MISTAKE_TYPES)}. Nothing was logged.'
+                return None
             text = ask(stdscr, 'what went wrong:')
-            act(state, mdv.add_mistake, key, mtype.lower(), text,
+            act(state, mdv.add_mistake, key, mtype, text,
                 pick=lambda o: 'Logged: ' + clean(o.splitlines()[-1].lstrip('- [ ]')) if o else '')
         elif k == ord('c'):
             return ('quiz',)
