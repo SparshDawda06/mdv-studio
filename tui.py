@@ -68,7 +68,7 @@ HELP = [
                'p   pomodoro blocks (asks which subject)', 'L   log minutes studied away from the PC']),
     ('Plan', ['t   tick a group: subject, number, your own words',
               '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
-    ('Board and History', ['   read only: exams, progress, papers, last 7 days']),
+    ('Board and History', ['   read only: exam countdown, pace per subject, weeks', '   to the last exam, papers; the last 7 days']),
     ('Practice', ['f   fix the mistake you name (marks it done)', 'm   log a new mistake',
                   'c   the flashcard quiz (comes back here after)']),
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
@@ -207,8 +207,8 @@ def days_text(days):
     if days is None:
         return ''
     if days < 0:
-        return f'{-days} days late'
-    return 'today' if days == 0 else f'{days} days'
+        return f'{-days} day late' if days == -1 else f'{-days} days late'
+    return 'today' if days == 0 else '1 day' if days == 1 else f'{days} days'
 
 
 # ---------------------------------------------------------------- data and rows
@@ -263,7 +263,13 @@ def stopwatch_rows(run, at):
 def study_rows(D, at):
     t = at.date()
     tstr = t.isoformat()
-    L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website'), '']
+    L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website')]
+    B = mdv.board(D, t)
+    nx = B['next']
+    if nx:
+        n = nx['to_exam']
+        L.append([(mdv.countdown_line(B), 'late' if n <= 14 else 'due' if n <= 30 else 'acc')])
+    L.append('')
     run = D['timer'].get('running')
     if run:
         L += stopwatch_rows(run, at)
@@ -342,41 +348,113 @@ def plan_rows(D, at):
     return L
 
 
+STATE_STYLE = {'today': 'late', 'on track': 'ok', 'done': 'ok', 'later': 'dim', 'behind': 'due', 'late': 'late',
+               'danger': 'late', 'over': 'faint', 'unknown': 'dim'}
+
+
+def short_day(d):
+    return f'{d:%a} {d.day:>2} {d:%b}' if d else '-'
+
+
+def timeline_rows(B, t):
+    """One row per subject, one cell per week from this week to the last exam:
+    ━ chapter study, · revision, P a paper, ◆ the exam, ▼ marks this week."""
+    if not B['last']:
+        return []
+    monday = t - datetime.timedelta(days=t.weekday())
+    weeks = []
+    d = monday
+    while d <= B['last']:
+        weeks.append(d)
+        d += datetime.timedelta(days=7)
+    weeks = weeks[:18]  # 18 weeks x 3 = 54 columns, fits 80 with the names
+    top = [('  ' + ' ' * 18, '')]
+    for i, w in enumerate(weeks):
+        lab = '▼  ' if i == 0 else (f'{w:%b}' if w.day <= 7 else '   ')
+        top.append((lab[:3], 'acc' if i == 0 else 'dim'))
+    out = [top]
+    for s in B['by_exam']:
+        row = [(f'  {s["name"]:<18}', STATE_STYLE.get(s['state'], ''))]
+        for w in weeks:
+            end = w + datetime.timedelta(days=6)
+            inside = (lambda x: x and w <= x <= end)
+            if inside(s['exam']):
+                cell = (' ◆ ', 'late' if s['to_exam'] <= 14 else 'h')
+            elif any(inside(p['date']) for p in s['papers']):
+                cell = (' P ', 'due')
+            elif s['exam'] and w > s['exam']:
+                cell = ('   ', '')
+            elif s['start'] and s['finish'] and end >= s['start'] and w <= s['finish'] and s['left']:
+                cell = ('━━━', 'acc')
+            elif s['finish'] and w > s['finish'] or not s['left']:
+                cell = (' · ', 'faint')
+            else:
+                cell = ('   ', '')
+            row.append(cell)
+        out.append(row)
+    out.append([('  ━ chapters   · revision   P paper   ◆ exam   ▼ this week', 'faint')])
+    return out
+
+
 def board_rows(D, at):
     t = at.date()
-    L = [head('Board', 'days to the exams, progress per subject, paper dates'), '']
-    exams = ((D['export'] or {}).get('schedule') or {}).get('exams', [])
-    if exams:
-        L += [head('Exams'), '']
-        for e in sorted(exams, key=lambda x: x.get('date') or ''):
-            try:
-                left = (datetime.date.fromisoformat(e['date']) - t).days
-            except Exception:
-                left = None
-            L.append([(f'  {mdv.desk_name(e.get("subject")):<18}', ''), (f'{e.get("date", "?"):<12}', 'dim'),
-                      (days_text(left), days_style(left, 14))])
+    B = mdv.board(D, t)
+    L = [head('Board', 'board exam countdown, pace and papers'), '']
+    if not B['by_exam']:
+        return L + [[('No exam dates found: add an Exam column to 07_COMPLETION_PLAN.md.', 'due')]]
+    for w in B['warnings']:
+        L.append([(' ! ', 'key'), ('  ' + w, 'due')])
+    if B['warnings']:
         L.append('')
-    L += [head('Progress per subject', 'finish-by dates from 07_COMPLETION_PLAN.md'), '']
-    for key in mdv.SUBJECT_ORDER:
-        g = D['status'].get(key, [])
-        done = sum(1 for x in g if x['done'])
-        pct = 100 * done / len(g) if g else 0
-        fin = D['plan']['finish'].get(key)
-        days = (fin - t).days if fin else None
-        finished = bool(g) and done == len(g)
-        row = [(f'  {mdv.desk_name(key):<18}', ''), *bar(pct, 20, 'ok' if finished else 'acc'),
-               (f'  {done:>2} of {len(g):<2}', 'dim')]
-        if fin:
-            row += [(f'   finish by {fin:%d %b}  ', 'dim'),
-                    ('done' if finished else days_text(days), 'ok' if finished else days_style(days))]
+    nx = B['next']
+    if nx:
+        n = nx['to_exam']
+        L.append([('  NEXT  ', 'tabon'), (f'  {nx["name"]}  ', 'h'), (mdv.nice_day(nx['exam'], t), ''),
+                  (f'   {mdv.exam_left_text(n)}', 'late' if n <= 14 else 'due' if n <= 30 else 'ok'),
+                  (f' · {mdv.weeks_days(n)}' if n > 1 else '', 'dim')])
+    else:
+        L.append([('  All board exams are over.', 'ok')])
+    nd = (lambda d: f'{d:%a} {d.day} {d:%b}')
+    L.append([(f'  Exams {nd(B["first"])} to {nd(B["last"])}', 'dim')]
+             + ([(f' · about {B["hours_left"]:g} h of chapters left at {B["budget"]:g} h a day', 'dim')]
+                if B['hours_left'] else []))
+    now_s = next((s for s in B['by_exam'] if s['state'] in ('on track', 'behind')), None)
+    if now_s and now_s['need_h'] is not None:
+        real = B['week_hours_per_day']
+        L.append([('  Timed in the last 7 days: ', 'dim'),
+                  (f'{mdv.hm(B["week_minutes"])} ({real:.1f} h a day)', 'ok' if real >= now_s['need_h'] else 'due'),
+                  (f' · {now_s["name"]} needs {now_s["need_h"]:.1f}', 'dim')])
+    L += ['', head('Exams', 'date, days left, days since the exam before'), '']
+    for s in B['by_exam']:
+        d = s['to_exam']
+        st = 'faint' if d < 0 else 'late' if d <= 14 else 'due' if d <= 30 else ''
+        L.append([(f'  {s["name"]:<18}', 'faint' if d < 0 else 'h' if s is nx else ''),
+                  (f'{short_day(s["exam"])}   ', 'dim'), (f'{mdv.exam_left_text(d):<14}', st),
+                  ('' if s['gap'] is None else f'{s["gap"]:>2} days after the one before', 'faint' if d < 0 else 'dim'),
+                  ('   ← next' if s is nx else '', 'acc')])
+    L += ['', head('Chapters and pace', 'groups from 02_STATUS.md, dates from 07_COMPLETION_PLAN.md'), '']
+    for s in B['by_exam']:
+        finished = s['total'] and not s['left']
+        pct = 100 * s['done'] / s['total'] if s['total'] else 0
+        row = [(f'  {s["name"]:<18}', ''), *bar(pct, 10, 'ok' if finished else 'acc'),
+               (f' {s["done"]:>2} of {s["total"]:<2}', 'dim')]
+        if s['finish'] and s['left'] and s['state'] != 'over':
+            row += [(f' by {short_day(s["finish"])} ', 'dim'),
+                    (f'{days_text(s["to_finish"]):<9}', days_style(s['to_finish']))]
+        row.append((f'  {s["state"].upper()}', STATE_STYLE.get(s['state'], '')))
         L.append(row)
-    soon = [p for p in D['plan']['papers'] if p['date'] and 0 <= (p['date'] - t).days <= 21]
-    if soon:
-        L += ['', head('Papers due within 21 days'), '']
-        for p in soon:
+        if s['state'] != 'over':
+            more = [s['why']] + mdv.buffer_words(s)
+            L.append([('      ' + ' · '.join(more), 'dim')])
+    L += ['', head('Weeks to the last exam'), ''] + timeline_rows(B, t)
+    papers = [p for p in D['plan']['papers'] if p['date'] and 0 <= (p['date'] - t).days <= 21]
+    if papers:
+        L += ['', head('Papers in the next 21 days', 'sit one only when the subject is all ticked'), '']
+        for p in papers:
             d = (p['date'] - t).days
-            L.append([(f'  {p["label"]:<14}', days_style(d, 3)), (f'{mdv.desk_name(p["subject"])}: ', 'acc'),
-                      (clean(p['paper'])[:80], '')])
+            L.append([(f'  {short_day(p["date"])}  ', days_style(d, 3)), (f'{days_text(d):<9}', days_style(d, 3)),
+                      (f'{mdv.desk_name(p["subject"])}: ', 'acc'),
+                      (clean(p['paper'].split(', then')[0])[:60], '')])
     return L
 
 

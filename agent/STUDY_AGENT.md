@@ -34,6 +34,7 @@ They are tested and change one thing at a time. Prefer them over editing those f
 | Do this | Command |
 |---|---|
 | See everything (today, progress, time, exams, drills) | `mdv --desk --print` |
+| Days to each board exam, pace needed, next papers | `mdv --board` |
 | Start timing a subject | `mdv --start SUBJECT [topic]` |
 | Stop the timer and log it | `mdv --stop` |
 | What is running, time today | `mdv --timer` |

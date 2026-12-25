@@ -224,6 +224,52 @@ class Desk(unittest.TestCase):
         self.assertNotIn('Progress  ', out.split('\n')[0])  # no stray checklist header
         self.assertTrue(os.path.exists(os.path.join(self.study, '09_Study_Desk_Data', 'DASHBOARD.md')))
 
+    def countdown(self, day):
+        out = self.mdv('--desk', '--print', today=day, now=day + 'T09:00:00').stdout
+        return out.split('Board exam countdown', 1)[1].split('Today', 1)[0]
+
+    def test_countdown_uses_the_plan_exam_dates_and_shows_gaps_and_pace(self):
+        out = self.countdown('2026-12-25')
+        self.assertIn('Next board exam: Accountancy on Tue 23 Feb 2027, 60 days left (8 weeks 4 days)', out)
+        self.assertIn('74 days left', out)  # Applied Maths from the plan, not in the export
+        self.assertIn('14 days before Applied Maths', out)
+        self.assertIn('0.8 h a day keeps it on time', out)  # 9 h for 3 groups left, over 25 Dec..4 Jan
+        self.assertIn('next paper Sat 2 Jan 2027 (8 days): MOCK_01', out)
+        self.assertIn('About 15 hours of chapter study are left', out)  # 6 h + 9 h
+        self.assertIn('you timed 0 min in all (0.0 hours a day); Accountancy needs 0.8 hours a day. Time every block', out)
+        self.mdv('--log', 'accounts', '120', today='2026-12-24', now='2026-12-24T20:00:00')
+        self.assertIn('you timed 2 h 00 min in all (0.3 hours a day)', self.countdown('2026-12-25'))
+        top = self.mdv('--desk', '--print').stdout.split('Right now')[0]
+        self.assertIn('Accountancy board exam in 60 days (Tue 23 Feb 2027), on track.', top)
+
+    def test_countdown_says_behind_late_today_and_over(self):
+        out = self.countdown('2027-01-03')
+        self.assertIn('(1 day)  behind', out)
+        self.assertIn('needs 4.5 h a day to finish on time, the plan has 3', out)  # 9 h in 2 days
+        self.assertIn('2 days past finish-by', self.countdown('2027-01-06'))
+        self.assertIn('past the latest safe date', self.countdown('2027-02-10'))
+        self.assertIn('The Accountancy board exam is today', self.countdown('2027-02-23'))
+        out = self.countdown('2027-02-24')
+        self.assertIn('Next board exam: Applied Maths on Tue 9 Mar, 13 days left', out)
+        self.assertIn('Accountancy  Tue 23 Feb  over', out)
+        self.assertIn('All board exams are over', self.countdown('2027-03-10'))
+
+    def test_countdown_warns_when_the_website_date_disagrees_and_falls_back_to_it(self):
+        path = '09_Study_Desk_Data/study_desk_export.json'
+        data = json.loads(self.read(path))
+        data['schedule']['exams'][0]['date'] = '2027-02-24'
+        self.write(path, json.dumps(data))
+        out = self.countdown('2026-12-25')
+        self.assertIn('the plan says the exam is on Tue 23 Feb 2027, the study-desk website says Wed 24 Feb 2027', out)
+        self.assertIn('60 days left', out)  # the plan wins
+        self.write('00_Plan/07_COMPLETION_PLAN.md', PLAN.replace(' Exam |', ' Notes |'))
+        self.assertIn('61 days left', self.countdown('2026-12-25'))  # no Exam column: the website date
+
+    def test_plan_dates_keep_their_year_all_season(self):
+        self.write('00_Plan/07_COMPLETION_PLAN.md', PLAN.replace('# Completion plan', '# Completion plan\n\n*Written 25 Dec 2026.*'))
+        out = self.countdown('2027-08-30')  # nearest-to-today would read 23 Feb as 2028
+        self.assertIn('All board exams are over', out)
+
     def test_desk_follows_the_plan_windows(self):
         out = self.mdv('--desk', '--print', today='2027-01-07', now='2027-01-07T09:00:00').stdout
         self.assertIn('Main work: The rest of Applied Maths (Track B)', out)
