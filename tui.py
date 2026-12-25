@@ -12,7 +12,8 @@ Keys: h and l (or the left and right arrows, or Tab) switch tabs. j and k (or th
 up and down arrows) scroll, PgUp and PgDn page, g and G go to the top and the
 bottom. 1 to 5 start a subject timer on the Study tab, x stops, p starts a
 pomodoro, L logs minutes. On Plan, t ticks a chapter (it asks for your words).
-On Practice, f fixes a mistake, m logs one, c runs the flashcard quiz. On
+On Practice, f fixes a mistake, m logs one, s starts a suggested drill's
+timer, o opens its notes, c runs the flashcard quiz. On
 Library, Enter opens a folder or a note in neovim, u goes up.
 
 a opens the AI panel on any tab: pi on the local qwen4 with the study brief and
@@ -59,7 +60,7 @@ FOOT = {
     'Plan': 't tick a group · ' + NAV,
     'Board': NAV,
     'History': NAV,
-    'Practice': 'f fix mistake · m log mistake · c quiz · ' + NAV,
+    'Practice': 'f fix · m log mistake · s/o drill timer/notes · c quiz · ' + NAV,
     'Library': 'Enter open · u up · j/k select · g/G first/last · a AI · h/l tabs · ? help · q quit',
 }
 HELP = [
@@ -69,6 +70,7 @@ HELP = [
               '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
     ('Board and History', ['   read only: exams, progress, papers, last 7 days']),
     ('Practice', ['f   fix the mistake you name (marks it done)', 'm   log a new mistake',
+                  's   start the timer for a drill · o   open its notes',
                   'c   the flashcard quiz (comes back here after)']),
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
                  'j/k   move the selection; g/G first and last']),
@@ -218,7 +220,16 @@ def data():
         CACHE['D'] = mdv.desk_data()
         CACHE['cards'] = mdv.find_cards([mdv.default_study()])
         CACHE['srs'] = mdv.load_srs()
+        CACHE['A'] = None  # mistake patterns: worked out when Practice is first drawn
     return CACHE['D'], CACHE['cards'], CACHE['srs']
+
+
+def analysis():
+    """Mistake patterns and drills, cached with the desk data."""
+    D = data()[0]
+    if CACHE.get('A') is None:
+        CACHE['A'] = mdv.mistake_analysis(D)
+    return CACHE['A']
 
 
 def today_minutes(D, tstr):
@@ -416,6 +427,23 @@ def practice_rows(D, cards, srs, at):
         L.append([(f'  {i:>2}. ', 'dim'), (f'{mdv.desk_name(m["subject"])}', 'acc'),
                   (f' · {m["chapter"]}' if m['chapter'] else '', 'dim'), (f' [{m["type"]}] ', 'dim'),
                   (m['text'][:60], ''), (f'  redo {m["redo"]}', st)])
+    A = analysis()
+    L += ['', head('Patterns', 'from MISTAKES.md and study-desk; mdv --mistakes prints them'), '']
+    if not A['entries']:
+        L.append([('  No mistakes logged yet, so no patterns. Press m after every wrong question.', 'dim')])
+    width = max(40, min(100, getattr(curses, 'COLS', 100) - 8))
+    for p in A['patterns']:
+        for k, part in enumerate(textwrap.wrap(p, width)):
+            L.append([('  - ' if k == 0 else '    ', 'dim'), (part, '')])
+    L += ['', head('Drills', 's starts the timer for one, o opens its notes'), '']
+    if A['entries'] and not A['drills']:
+        L.append([('  None: every logged mistake is fixed.', 'ok')])
+    for i, d in enumerate(A['drills'], 1):
+        where = ' · '.join(x for x in (mdv.desk_name(d['subject']) if d['subject'] else '', d['chapter']) if x)
+        L.append([(f'  {i:>2}. ', 'dim'), (where or 'Habit', 'acc'), (f'  ({d["why"]})',
+                  'due' if 'due' in d['why'] else 'dim')])
+        for part in textwrap.wrap(d['do'], width - 4):
+            L.append([('      ', ''), (part, '')])
     L += ['', head('Flashcards', 'c starts the quiz'), '']
     due = sum(1 for c in cards if c['id'] in srs and srs[c['id']]['due'] <= tstr)
     new = sum(1 for c in cards if c['id'] not in srs)
@@ -998,15 +1026,38 @@ def tab_key(stdscr, state, k):
                 state['msg'] = 'a number, please.'
         elif k == ord('m'):
             try:
-                key = mdv.subject_key(ask(stdscr, 'subject: '))
-                mtype = ask(stdscr, 'type (concept, careless, time, reading): ')
+                key = mdv.subject_key(ask(stdscr, 'subject: '), allow_other=False)
+                mtype = ask(stdscr, 'type (concept, careless, time, reading): ').strip().lower()
+                if mtype not in mdv.MISTAKE_TYPES:
+                    raise SystemExit(f'type must be one of: {", ".join(mdv.MISTAKE_TYPES)}')
+                chapter = ask(stdscr, 'chapter (Enter to let mdv guess): ')
                 text = ask(stdscr, 'what went wrong: ')
-                out, _ = captured(mdv.add_mistake, key, mtype.lower(), text)
+                out, _ = captured(mdv.add_mistake, key, mtype, text, chapter.strip())
                 state['msg'] = out.splitlines()[-1] if out else 'logged.'
             except SystemExit as e:
                 state['msg'] = str(e.code)
         elif k == ord('c'):
             return ('quiz',)
+        elif k in (ord('s'), ord('o')):
+            drills = analysis()['drills']
+            if not drills:
+                state['msg'] = 'no drills yet: log mistakes with m first.'
+                return None
+            n_line = ask(stdscr, f'drill number (1-{len(drills)}): ')
+            try:
+                d = drills[int(n_line) - 1]
+            except (ValueError, IndexError):
+                state['msg'] = 'no such drill.'
+                return None
+            if k == ord('o'):
+                if d['files']:
+                    return ('note', d['files'][0])
+                state['msg'] = 'that drill has no notes file.'
+            elif not d['subject']:
+                state['msg'] = 'a habit drill has no subject to time.'
+            else:
+                out, _ = captured(mdv.timer_start, d['subject'], f'drill: {d["chapter"] or d["kind"]}')
+                state['msg'] = out.splitlines()[-1] if out else 'started.'
     elif tab == 'Library':
         if k in (10, 13, curses.KEY_ENTER):
             cur = state['stack'][-1] if state['stack'] else mdv.default_study()

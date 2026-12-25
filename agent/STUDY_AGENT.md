@@ -39,6 +39,7 @@ They are tested and change one thing at a time. Prefer them over editing those f
 | What is running, time today | `mdv --timer` |
 | Log study that was not timed | `mdv --log SUBJECT MINUTES [topic]` |
 | Log a mistake | `mdv --mistake SUBJECT TYPE "what went wrong" --chapter "Chapter"` |
+| See mistake patterns and the drills they call for | `mdv --mistakes [SUBJECT]` (read-only) |
 | List chapter groups with their numbers (read only) | `mdv --chapters [SUBJECT]` |
 | Tick a finished chapter group | `mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "Sparsh's exact words"` |
 | Untick a group | `mdv --untick-chapter SUBJECT NUMBER_OR_TEXT --said "Sparsh's exact words"` |
@@ -89,4 +90,5 @@ Do not start a pomodoro (`mdv --pomo`) yourself: it runs in the foreground. Tell
 - When Sparsh asks "what should I do now", answer from the current study window, the next unticked
   group and the drills (cards due, mistakes due, papers soon). Keep it to a few lines.
 - When Sparsh reports a mistake from a paper, log each one with its type, then say when to redo it.
+- When Sparsh asks what to practise, run `mdv --mistakes` and suggest its first drills in your own short words. Do not invent patterns: if it says no mistakes are logged, say so.
 - At night, a good check-in is: what was done today, time logged, mistakes logged, what is first tomorrow.

@@ -12,6 +12,7 @@
     mdv --pomo SUBJ [topic] pomodoro blocks with breaks (--work 50 --break 10 --rounds 4)
     mdv --log SUBJ MIN      log study that was not timed
     mdv --mistake SUBJ TYPE TEXT   add a line to 00_Plan/MISTAKES.md (redo in 3 days)
+    mdv --mistakes [SUBJ]          patterns in the logged mistakes and the drills they call for
     mdv --chapters [SUBJ]   list the chapter groups in 02_STATUS.md with their numbers
     mdv --tick-chapter SUBJ N --said "..."   tick one group in 02_STATUS.md (Sparsh's word only)
     mdv --agent [message]   the study agent (pi on local qwen4) that can run all of the above
@@ -709,6 +710,7 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
        mdv --log SUBJECT MINUTES [topic]
        mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]
+       mdv --mistakes [SUBJECT]
        mdv --chapters [SUBJECT]
        mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"
        mdv --agent [--print] [--dry-run] [message]
@@ -1226,6 +1228,311 @@ def add_mistake(subject, mtype, text, chapter=''):
     print(f'Added to {path}:\n{line}')
 
 
+# ---------------------------------------------------------------- study desk: mistake patterns and drills
+
+SUBJECT_DIRS = {'accounts': '01_Accountancy', 'bst': '02_Business_Studies', 'eco': '03_Economics',
+                'maths': '04_Applied_Maths', 'english': '05_English'}
+# what the drill for each kind of mistake asks for
+DRILL_TEXT = {
+    'concept': ('Reread {notes}, close it, write the rule or format from memory, '
+                'then solve 3 questions from {bank} without looking back.'),
+    'careless': ('Redo 5 questions from {bank} slowly; after every step check signs, totals and '
+                 'carried figures before you move on. Look at answers only at the end.'),
+    'time': ('Timed set: 4 questions from {bank} at board pace (about 1.5 minutes a mark). '
+             'Write the minutes each one took next to it.'),
+    'reading': ('For 5 questions from {bank}, underline what is asked and list the given figures '
+                'before you start, then check your answer replies to that exact question.'),
+    'wrong': 'Redo the questions you got wrong, then 3 fresh ones from {bank}.',
+}
+# a habit drill when one kind of mistake is most of the log
+HABIT_TEXT = {
+    'concept': 'Most mistakes are about the idea itself: before each new chapter question set, '
+               'say the rule out loud in two lines first.',
+    'careless': 'Most mistakes are slips: keep a two-minute check at the end of every answer '
+                '(totals, signs, units, both sides of every entry).',
+    'time': 'Most mistakes come from time: do one timed section a day and stop at the board time limit.',
+    'reading': 'Most mistakes come from misreading: underline the exact ask in every question before writing.',
+}
+STOP_WORDS = set('''a an and are as at be but by did do does for from had has have he her his how i if in
+into is it its me my no not of on or our she so than that the their them then there these they this to
+too up us was we were what when which who why will with you your used use got wrong instead forgot
+missed should would could also only just again question answer'''.split())
+
+
+def _words(text):
+    """Lower-case words of 4+ letters, plural s dropped, common words left out."""
+    out = []
+    for w in re.findall(r'[a-z]+', (text or '').lower()):
+        if len(w) > 4 and w.endswith('s') and not w.endswith('ss'):
+            w = w[:-1]
+        if len(w) >= 4 and w not in STOP_WORDS:
+            out.append(w)
+    return out
+
+
+def _subject_of(name):
+    """'Accountancy', 'accounts' or 'acc' -> 'accounts'; unknown -> 'other'."""
+    w = ' '.join((name or '').lower().replace('_', ' ').split())
+    for key, words in SUBJECT_WORDS.items():
+        if w in words or w == desk_name(key).lower():
+            return key
+    return 'other'
+
+
+def _chapter_files(subject):
+    """Notes and question-bank files of one subject: [(kind, path, words)]."""
+    base = os.path.join(default_study(), SUBJECT_DIRS.get(subject, '-'))
+    out = []
+    for kind in ('notes', 'question_bank'):
+        root = os.path.join(base, kind)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(('.', '_')))
+            for f in sorted(files):
+                if f.endswith('.md') and not f.startswith(('00_', '99_')):
+                    p = os.path.join(dirpath, f)
+                    rel = os.path.relpath(p, root)
+                    heads = set()
+                    try:
+                        with open(p, encoding='utf-8', errors='replace') as fh:
+                            for k, ln in enumerate(fh):
+                                if k > 400:
+                                    break
+                                if ln.startswith('#'):
+                                    heads.update(_words(ln))
+                    except OSError:
+                        pass
+                    out.append((kind, p, set(_words(rel.replace('_', ' ').replace('/', ' '))), heads))
+    return out
+
+
+def _best_file(files, kind, words, need=1):
+    """The file of this kind whose name (counted 3 times) and headings share most words."""
+    best, score = None, 0
+    for k, p, name, heads in files:
+        s = 3 * len(name & words) + len(heads & words)
+        if k == kind and s > score:
+            best, score = p, s
+    return best if score >= need else None
+
+
+def _group_name(text):
+    """'Goodwill' from '- [ ] Goodwill — notes', 'Macro: Determination of income & employment' from a long one."""
+    return re.split(r'\s[—(-]|\(|,', text)[0].strip()
+
+
+def _match_group(subject, words, status):
+    hits = []
+    for g in status.get(subject, []):
+        name = _group_name(g['text'])
+        s = len(set(_words(g['text'])) & words)
+        if s:
+            hits.append((s, name))
+    hits.sort(reverse=True)
+    if hits and (len(hits) == 1 or hits[0][0] > hits[1][0]):
+        return hits[0][1]
+    return ''
+
+
+def _guess_chapter(subject, text, status, files):
+    """A chapter name for a mistake logged without one: the one 02_STATUS.md group whose words it
+    shares; failing that, the notes file whose headings share them, named by its group."""
+    words = set(_words(text))
+    hit = _match_group(subject, words, status)
+    if hit:
+        return hit
+    f = _best_file(files, 'notes', words, need=2)
+    if not f:
+        return ''
+    r = os.path.relpath(f, default_study())
+    unit = set(_words(os.path.dirname(r).split(os.sep, 2)[-1].replace('_', ' ').replace('/', ' ')))
+    whole = set(_words(r.replace('_', ' ').replace('/', ' ')))
+    return (unit and _match_group(subject, unit, status)) or _match_group(subject, whole, status) or \
+        os.path.splitext(os.path.basename(f))[0].lstrip('Ch0123456789_').replace('_', ' ')
+
+
+def mistake_entries(D):
+    """Every logged mistake in one shape: this PC's MISTAKES.md, study-desk mistakes,
+    wrong practice answers and past-paper questions that lost marks."""
+    out = []
+    for m in D['mistakes']:
+        out.append({'source': 'MISTAKES.md', 'subject': _subject_of(m['subject']), 'chapter': m['chapter'],
+                    'type': m['type'], 'text': m['text'], 'date': m['date'], 'fixed': m['fixed'],
+                    'redo': m['redo']})
+    tabs = (D.get('export') or {}).get('tables', {})
+    for r in tabs.get('mistakes', {}).get('rows', []):
+        mtype = (r.get('type') or '').lower()
+        out.append({'source': 'study-desk', 'subject': _subject_of(r.get('subject')),
+                    'chapter': r.get('chapter') or '', 'type': mtype if mtype in MISTAKE_TYPES else 'concept',
+                    'text': ' '.join((r.get('text') or '').split()), 'date': (r.get('created_local') or '')[:10],
+                    'fixed': (r.get('status') or '').lower() in ('done', 'fixed', 'mastered'),
+                    'redo': (r.get('next_due') or '')[:10]})
+    for r in tabs.get('practice_answers', {}).get('rows', []):
+        if str(r.get('correct')) in ('0', 'False', 'false'):
+            f = r.get('file') or ''
+            out.append({'source': 'practice', 'subject': _subject_of(r.get('subject')),
+                        'chapter': os.path.splitext(os.path.basename(f))[0].lstrip('0123456789_').replace('_', ' '),
+                        'type': 'wrong', 'text': f'question {r.get("question_id", "?")} in {os.path.basename(f)}',
+                        'date': (r.get('at_local') or '')[:10], 'fixed': False, 'redo': '', 'file': f})
+    for r in tabs.get('pyq_attempts', {}).get('rows', []):
+        try:
+            lost = float(r.get('marks_max') or 0) - float(r.get('marks_got') or 0)
+        except ValueError:
+            continue
+        if lost > 0:
+            qid = str(r.get('qid') or '')
+            out.append({'source': 'past paper', 'subject': _subject_of(qid.split('-')[0].split('_')[0]),
+                        'chapter': '', 'type': 'wrong', 'text': f'{qid}: lost {lost:g} marks',
+                        'date': r.get('date') or '', 'fixed': False, 'redo': ''})
+    files = {}
+    for e in out:
+        if not e['chapter'] and e['subject'] != 'other':
+            if e['subject'] not in files:
+                files[e['subject']] = _chapter_files(e['subject'])
+            e['chapter'] = _guess_chapter(e['subject'], e['text'], D['status'], files[e['subject']])
+            e['guessed'] = bool(e['chapter'])
+    return out
+
+
+def mistake_analysis(D, subject=None):
+    """Patterns in the logged mistakes and the drills they call for. Nothing is invented:
+    with no mistakes logged, there are no patterns and no drills."""
+    tstr = today().isoformat()
+    E = [e for e in mistake_entries(D) if not subject or e['subject'] == subject]
+    A = {'entries': E, 'patterns': [], 'drills': [], 'by_subject': {}, 'by_type': {}, 'by_chapter': {}}
+    if not E:
+        return A
+    for e in E:
+        A['by_subject'][e['subject']] = A['by_subject'].get(e['subject'], 0) + 1
+        A['by_type'][e['type']] = A['by_type'].get(e['type'], 0) + 1
+        k = (e['subject'], e['chapter'] or '(no chapter)')
+        A['by_chapter'].setdefault(k, []).append(e)
+    n = len(E)
+    P = A['patterns']
+    if n < 3:
+        P.append(f'Only {n} mistake{"s" if n != 1 else ""} logged, too few to call a pattern yet. '
+                 'Keep logging every wrong question; patterns show from about 5.')
+    late = [e for e in E if not e['fixed'] and e['redo'] and e['redo'] < tstr]
+    if late:
+        P.append(f'{len(late)} redo{"s are" if len(late) != 1 else " is"} overdue. A mistake you do not redo '
+                 'tends to come back in the exam.')
+    for (s, ch), es in sorted(A['by_chapter'].items(), key=lambda kv: -len(kv[1])):
+        if len(es) >= 2 and ch != '(no chapter)':
+            types = sorted({e['type'] for e in es})
+            P.append(f'{desk_name(s)} - {ch}: {len(es)} mistakes ({", ".join(types)}). This is a weak spot.')
+        fixed_dates = [e['date'] for e in es if e['fixed']]
+        if fixed_dates and ch != '(no chapter)' and any(e['date'] > min(fixed_dates) for e in es if not e['fixed']):
+            P.append(f'{desk_name(s)} - {ch}: a mistake came back after an earlier one was fixed. '
+                     'Redo it again a week later, not just once.')
+    top_t, top_c = max(A['by_type'].items(), key=lambda kv: kv[1])
+    # one kind of mistake leads only when it is 40% or more and ahead of every other kind
+    leads = n >= 3 and top_c / n >= 0.4 and top_t in HABIT_TEXT and \
+        sum(1 for c in A['by_type'].values() if c == top_c) == 1
+    if n >= 3:
+        if leads:
+            P.append(f'{top_c} of {n} mistakes are {top_t} mistakes.')
+        top_s, top_sc = max(A['by_subject'].items(), key=lambda kv: kv[1])
+        if top_sc / n >= 0.5 and len(A['by_subject']) > 1:
+            P.append(f'{desk_name(top_s)} has {top_sc} of {n} mistakes.')
+    seen = {}
+    for e in E:
+        for w in set(_words(e['text'])):
+            seen[w] = seen.get(w, 0) + 1
+    rep = sorted((c, w) for w, c in seen.items() if c >= 2)[::-1][:5]
+    if rep:
+        P.append('Words that keep coming up: ' + ', '.join(f'"{w}" ({c} times)' for c, w in rep) + '.')
+    # ---- drills: one per weak spot (subject and chapter), the most urgent first, then one habit
+    Dr = A['drills']
+    rel = lambda p: os.path.relpath(p, default_study()) if p else None
+    files_of = {}
+    groups = []
+    for (s, ch), es in A['by_chapter'].items():
+        opened = [e for e in es if not e['fixed']]
+        if not opened:
+            continue
+        due = sorted((e for e in opened if e['redo'] and e['redo'] <= tstr), key=lambda e: e['redo'])
+        late = sum(1 for e in due if e['redo'] < tstr)
+        score = len(opened) + 2 * late + len(due) + (1 if len(es) > len(opened) else 0)
+        groups.append((score, s, ch, opened, due))
+    groups.sort(key=lambda g: (-g[0], SUBJECT_ORDER.index(g[1]) if g[1] in SUBJECT_ORDER else 9, g[2]))
+    for score, s, ch, es, due in groups[:6]:
+        counts = {}
+        for e in es:
+            counts[e['type']] = counts.get(e['type'], 0) + 1
+        main = max(counts.items(), key=lambda kv: (kv[1], kv[0] == 'concept'))[0]
+        named = ch != '(no chapter)'
+        if s not in files_of:
+            files_of[s] = _chapter_files(s) if s != 'other' else []
+        files = files_of[s]
+        words = {w for e in es for w in _words(e['text'])}
+        notes = bank = None
+        if named:
+            notes = _best_file(files, 'notes', set(_words(ch)))
+            bank = _best_file(files, 'question_bank', set(_words(ch)))
+        notes = notes or _best_file(files, 'notes', words, need=2)
+        bank = bank or _best_file(files, 'question_bank', words, need=2)
+        place = ch if named else 'this subject'
+        steps = []
+        if due:
+            first = due[0]
+            steps.append(f'First redo the question you got wrong ({"overdue since " + first["redo"] if first["redo"] < tstr else "due today"}): '
+                         f'{first["text"]}' + (f', and {len(due) - 1} more due' if len(due) > 1 else '') +
+                         '. Tick each one in MISTAKES.md when it comes out right.')
+        steps.append(DRILL_TEXT.get(main, DRILL_TEXT['concept']).format(
+            notes=rel(notes) or f'your {desk_name(s)} notes on {place}',
+            bank=rel(bank) or f'the {desk_name(s)} question bank on {place}'))
+        why = f'{len(es)} open {main if len(counts) == 1 else "/".join(sorted(counts))} mistake{"s" if len(es) != 1 else ""}'
+        if due:
+            why += f', {len(due)} redo{"s" if len(due) != 1 else ""} due'
+        Dr.append({'subject': s if s != 'other' else '', 'chapter': ch if named else '', 'kind': main,
+                   'why': why, 'do': ' Then: '.join(steps),
+                   'files': [p for p in (notes, bank, *[e['file'] for e in es if e.get('file')]) if p]})
+    if leads:
+        Dr.append({'subject': '', 'chapter': '', 'kind': 'habit', 'why': f'{top_c} of {n} are {top_t}',
+                   'do': HABIT_TEXT[top_t], 'files': []})
+    return A
+
+
+def mistakes_report(subject=None):
+    """Plain text for `mdv --mistakes`: what is logged, the patterns, the drills."""
+    A = mistake_analysis(desk_data(), subject)
+    E = A['entries']
+    L = [f'Mistake patterns{" for " + desk_name(subject) if subject else ""} ({today().isoformat()})', '']
+    if not E:
+        L += ['No mistakes logged yet, so there are no patterns or drills to suggest.',
+              f'Both logs are empty: {mistakes_path()} and the study-desk mistakes table.',
+              '', 'Log every wrong question the day it happens:',
+              '  mdv --mistake accounts concept "goodwill: used average profit, not super profit" --chapter Goodwill',
+              '  (types: concept = did not know the idea, careless = a slip, time = ran out of time,',
+              '   reading = misread the question). In mdv --tui: Practice tab, press m.']
+        return '\n'.join(L) + '\n'
+    open_n = sum(1 for e in E if not e['fixed'])
+    L.append(f'{len(E)} logged, {open_n} still open.')
+    L.append('By subject: ' + ', '.join(f'{desk_name(s)} {c}' for s, c in
+                                       sorted(A['by_subject'].items(), key=lambda kv: -kv[1])))
+    L.append('By type: ' + ', '.join(f'{t} {c}' for t, c in sorted(A['by_type'].items(), key=lambda kv: -kv[1])))
+    srcs = {}
+    for e in E:
+        srcs[e['source']] = srcs.get(e['source'], 0) + 1
+    L.append('From: ' + ', '.join(f'{s} {c}' for s, c in srcs.items()))
+    L += ['', 'Patterns:']
+    L += [f'  - {p}' for p in A['patterns']] or ['  - none yet']
+    L += ['', 'Drills, most urgent first:']
+    for i, d in enumerate(A['drills'], 1):
+        where = ' - '.join(x for x in (desk_name(d['subject']) if d['subject'] else '', d['chapter']) if x)
+        L.append(f'  {i}. {where + ": " if where else ""}{d["do"]}')
+        L.append(f'     why: {d["why"]}' + (f'; start: mdv --start {d["subject"]} "drill: {d["chapter"] or d["kind"]}"'
+                                            if d['subject'] else ''))
+    if not A['drills']:
+        L.append('  - none: every logged mistake is fixed.')
+    guessed = [e for e in E if e.get('guessed')]
+    if guessed:
+        L += ['', f'{len(guessed)} chapter{"s were" if len(guessed) != 1 else " was"} guessed from the words of the '
+                  'mistake. Add --chapter when you log to be sure.']
+    return '\n'.join(L) + '\n'
+
+
 def list_chapters(subject=None):
     """Read-only: every chapter group with its number, per subject."""
     status = read_status()
@@ -1494,6 +1801,13 @@ def desk_markdown():
     else:
         L.append('No open mistakes on this PC. Log one with `mdv --mistake SUBJECT TYPE "what went wrong"` '
                  '(types: concept, careless, time, reading), or tell the agent.')
+    drills = mistake_analysis(D)['drills'] if (open_mis or web_mis) else []
+    if drills:
+        L += ['', 'Drills from these mistakes (`mdv --mistakes` shows the patterns and reasons):', '']
+        for d in drills[:4]:
+            where = ' - '.join(x for x in (desk_name(d['subject']) if d['subject'] else '', d['chapter']) if x)
+            L.append(f'- {("**" + where + "**: ") if where else ""}{d["do"]}')
+        L.append('')
     for r in web_mis[:10]:
         text = ' '.join((r.get('text') or '').split())
         L.append(f'- study-desk: {desk_name(r.get("subject"))} - {r.get("chapter", "")}: {text[:80]} ({r.get("status", "")})')
@@ -1786,6 +2100,10 @@ def main():
                      f'       TYPE is one of: {", ".join(MISTAKE_TYPES)}')
         return add_mistake(subject_key(pos[0], allow_other=False), pos[1].lower(), ' '.join(pos[2:]),
                            vals.get('chapter', ''))
+
+    if '--mistakes' in flags:
+        sys.stdout.write(mistakes_report(subject_key(pos[0], allow_other=False) if pos else None))
+        return
 
     if '--chapters' in flags:
         return list_chapters(subject_key(pos[0], allow_other=False) if pos else None)
