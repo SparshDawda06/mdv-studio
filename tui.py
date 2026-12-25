@@ -16,7 +16,7 @@ On Practice, f fixes a mistake, m logs one, c runs the flashcard quiz. On
 Library, Enter opens a folder or a note in neovim, u goes up.
 
 a opens the AI panel on any tab: pi on the local qwen4 with the study brief and
-the text of the tab you are on. Type a question, Enter sends it; the answer
+the text of the tab you are on. Press i or Enter, type a question, Enter sends; the answer
 streams in beside the tab while the TUI keeps running. a closes the panel, A
 leaves for the full interactive agent and comes back. ? shows all keys, q leaves.
 """
@@ -72,7 +72,7 @@ HELP = [
                   'c   the flashcard quiz (comes back here after)']),
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
                  'j/k   move the selection; g/G first and last']),
-    ('AI panel', ['a   open or close the panel on any tab', 'i   type a question (Enter sends, Esc stops)',
+    ('AI panel', ['a   open or close the panel on any tab', 'i or Enter   type a question (Enter sends)',
                   'K   stop the answer · N   new conversation', '[ ]   scroll the panel up and down',
                   'A   the full interactive agent, then back here']),
     ('Moving around', ['h l   previous and next tab (also arrows, Tab)', 'j k   scroll (also up and down arrows)',
@@ -637,8 +637,9 @@ class Agent:
 
 AGENT = Agent()
 
-PANEL_FOOT_TYPING = 'type your question · Enter sends · Esc stops typing · arrows scroll the tab'
-PANEL_FOOT = 'AI panel: i ask · a close · K stop answer · N new chat · A full agent · [ ] scroll panel'
+PANEL_FOOT_TYPING = 'Enter send · Esc stop typing · Ctrl-U clear · up/down scroll the tab'
+PANEL_FOOT = ('i ask · a close · K stop answer · N new chat · A full agent · [/] scroll panel'
+              ' · h/l tabs · ? help · q quit')
 
 
 def panel_lines(width):
@@ -712,7 +713,7 @@ def loop(stdscr):
         status = (f'thinking {int(time.time() - AGENT.started)}s{dots}' if busy else 'ready')
         put(stdscr, 1, x, [(' AI ', 'ptitle'), ('  qwen4 study agent  ', 'you'),
                            (status, 'you' if busy else 'pdim')], w)
-        put(stdscr, 2, x, [('sees: the ' + TABS[state['tab']] + ' tab and the study folder', 'pdim')], w)
+        put(stdscr, 2, x, [('sees: ' + TABS[state['tab']] + ' tab, study folder', 'pdim')], w)
         top, bottom = 4, h - 4
         lines = panel_lines(w)
         if not AGENT.log:
@@ -731,7 +732,7 @@ def loop(stdscr):
             shown = ('> ' + state['input'])[-(w - 1):]
             put(stdscr, h - 2, x, [(shown, 'sel')], w, fill='sel')
             return (h - 2, x + len(shown))
-        hint = 'answering... (K stops)' if busy else 'i to ask a question'
+        hint = 'answering... (K stops)' if busy else 'i or Enter to ask a question'
         put(stdscr, h - 2, x, [(hint, 'pdim')], w)
         return None
 
@@ -758,10 +759,22 @@ def loop(stdscr):
         if is_msg:
             put(stdscr, h - 1, 0, [(' ' + text, 'msg')], w, fill='bar')
             return
+        parts = text.split(' · ')
+        gap = 3
+        # on a narrow screen: tighter gaps, then drop the movement hints, never ? help or q quit
+        for drop in (None, 'g/G', 'j/k', 'h/l', 'A', '[/]', 'N'):
+            if drop:
+                parts = [p for p in parts if not p.startswith(drop + ' ')]
+            for gap in (3, 2):
+                if 1 + sum(len(p) + gap for p in parts) <= w:
+                    break
+            else:
+                continue
+            break
         pieces = [(' ', 'foot')]
-        for part in text.split(' · '):
+        for part in parts:
             key, _, rest = part.partition(' ')
-            pieces += [(key, 'fkey'), (' ' + rest + '   ', 'foot')]
+            pieces += [(key, 'fkey'), (' ' + rest + ' ' * gap, 'foot')]
         put(stdscr, h - 1, 0, pieces, w, fill='bar')
 
     def draw():
@@ -872,12 +885,12 @@ def loop(stdscr):
             help_page(); body = draw(); continue
         if k == ord('a'):
             state['panel'] = not state['panel']
-            state['typing'] = state['panel'] and not AGENT.busy()
+            state['typing'] = False  # so a second a closes it; i or Enter starts typing
             body = draw(); continue
         if k == ord('A'):
             return ('agent', TABS[state['tab']], body)
         if state['panel']:
-            if k == ord('i'):
+            if k in (ord('i'), 10, 13, curses.KEY_ENTER):
                 state['typing'] = True; body = draw(); continue
             if k == ord('K'):
                 AGENT.stop(); body = draw(); continue

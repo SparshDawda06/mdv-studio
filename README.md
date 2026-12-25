@@ -123,7 +123,7 @@ bars. While a timer runs, the Study tab and the tab bar show a stopwatch countin
 
 The AI panel opens on the right of any tab. It runs the study agent (pi on qwen4, same brief)
 with the text of the tab you are looking at, so "what should I do with this?" works. Type a
-question and press Enter. The answer streams in while the TUI keeps running. Commands the agent
+question after pressing `i` (or Enter) and send it with Enter. The answer streams in while the TUI keeps running. Commands the agent
 runs show as `ran bash: ...`. Follow-ups stay in one conversation (kept in
 `~/.local/share/mdv-studio/tui-sessions`, apart from `mdv --agent` chats). `K` stops an answer,
 `N` starts a new conversation, `[` and `]` scroll the panel.
