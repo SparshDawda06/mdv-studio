@@ -1549,6 +1549,120 @@ def run_desk(plain):
     open_viewer(out, desk=True)
 
 
+# ---------------------------------------------------------------- study agent (pi on qwen4)
+
+def agent_brief_path():
+    return os.path.join(HERE, 'agent', 'STUDY_AGENT.md')
+
+
+def find_pi():
+    """MDV_PI, else ~/.local/bin/pi, else pi on PATH. (An older broken pi can sit earlier on PATH.)"""
+    p = os.environ.get('MDV_PI')
+    if p:
+        return p
+    p = os.path.expanduser('~/.local/bin/pi')
+    if os.path.exists(p) and os.access(p, os.X_OK):
+        return p
+    return shutil.which('pi')
+
+
+def backup_plan():
+    """Copy every 00_Plan/*.md before the agent starts. Keeps the newest 30 copies."""
+    src = plan_dir()
+    if not os.path.isdir(src):
+        return None
+    root = os.path.expanduser('~/.local/share/mdv-studio/backups')
+    dest = os.path.join(root, now().strftime('%Y%m%d-%H%M%S'))
+    os.makedirs(dest, exist_ok=True)
+    for f in sorted(os.listdir(src)):
+        if f.endswith('.md') and os.path.isfile(os.path.join(src, f)):
+            shutil.copy2(os.path.join(src, f), os.path.join(dest, f))
+    old = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
+    for d in old[:-30]:
+        shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    return dest
+
+
+def agent_context(backup):
+    """A short 'Right now' block for the agent: the same facts the desk shows."""
+    D = desk_data()
+    t, at = today(), now()
+    L = ['## Right now', '',
+         f'- Now: {at:%A %d %B %Y, %H:%M}.',
+         f'- Study folder: {default_study()}',
+         f'- The mdv command: `mdv` (it is {os.path.realpath(__file__)})',
+         f'- Copy of 00_Plan taken before this session: {backup or "none (no 00_Plan folder)"}']
+    run = D['timer'].get('running')
+    L.append('- Timer: ' + (running_line(run, at) if run else 'none running.'))
+    win = current_window(D['plan']['windows'], t)
+    if win:
+        L.append(f'- Study window today: {win["main"]}' + (f'; also {win["also"]}' if win['also'] else '') + '.')
+    done = sum(1 for g in D['status'].values() for x in g if x['done'])
+    total = sum(len(g) for g in D['status'].values())
+    L.append(f'- Chapter groups ticked in 02_STATUS.md: {done} of {total}.')
+    for key in SUBJECT_ORDER:
+        g = D['status'].get(key, [])
+        nxt = next((x for x in g if not x['done']), None)
+        fin = D['plan']['finish'].get(key)
+        L.append(f'  - {desk_name(key)}: {sum(1 for x in g if x["done"])} of {len(g)} ticked'
+                 + (f', finish by {fin:%d %b %Y}' if fin else '')
+                 + (f', next group {g.index(nxt) + 1}: {nxt["text"][:90]}' if nxt else ''))
+    if D['export'] is None:
+        L.append('- study-desk export: missing. Use the MCP tools, or ask Sparsh to run the export tool.')
+    else:
+        made = datetime.datetime.fromtimestamp(D['mtime'])
+        sessions = D['export'].get('tables', {}).get('sessions', {}).get('rows', [])
+        last = max((r.get('day_date') or '' for r in sessions), default='') or 'none'
+        L.append(f'- study-desk export: made {made:%d %b %Y %H:%M}; last timed session in it: {last}.')
+    mis = [m for m in D['mistakes'] if not m['fixed']]
+    L.append(f'- Open mistakes: {len(mis)} ({sum(1 for m in mis if m["redo"] <= t.isoformat())} due for a redo).')
+    return '\n'.join(L) + '\n'
+
+
+def agent_shim():
+    """A folder holding an `mdv` link to this file, put first on the agent's PATH."""
+    shim = os.path.expanduser('~/.local/share/mdv-studio/agent-bin')
+    os.makedirs(shim, exist_ok=True)
+    link = os.path.join(shim, 'mdv')
+    if os.path.realpath(link) != os.path.realpath(__file__):
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(os.path.realpath(__file__), link)
+    return shim
+
+
+def run_agent(message='', print_mode=False, dry=False):
+    """Start pi on the local qwen4 model with the study brief, in the study folder."""
+    pi = find_pi()
+    if not pi and not dry:
+        sys.exit('mdv: pi not found. Install it, or set MDV_PI to its path.')
+    brief = agent_brief_path()
+    if not os.path.exists(brief):
+        sys.exit(f'mdv: the agent brief is missing: {brief}')
+    backup = None if dry else backup_plan()
+    argv = [pi or 'pi', '--model', 'qwen4', '--append-system-prompt', brief,
+            '--append-system-prompt', agent_context(backup)]
+    if print_mode:
+        argv.append('-p')
+    if message:
+        argv.append(message)
+    cwd = default_study()
+    if dry:
+        print(json.dumps({'cwd': cwd, 'argv': argv}, indent=1, ensure_ascii=False))
+        return
+    env = dict(os.environ, MDV_BIN=os.path.realpath(__file__))
+    try:
+        env['PATH'] = agent_shim() + os.pathsep + env.get('PATH', '')
+    except OSError:
+        pass  # the brief also gives the full path
+    os.makedirs(cwd, exist_ok=True)
+    os.chdir(cwd)
+    try:
+        os.execve(argv[0], argv, env)
+    except OSError as e:
+        sys.exit(f'mdv: could not start {argv[0]}: {e}')
+
+
 def open_viewer(src, desk=False):
     """Open src (a file or folder) in the neovim viewer, live-updating. With desk=True a
     second watcher keeps rebuilding the dashboard from its data while it is open."""

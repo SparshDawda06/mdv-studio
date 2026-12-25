@@ -308,6 +308,44 @@ class Desk(unittest.TestCase):
         self.mdv('--untick-chapter', 'accounts', '2', '--said', 'not really done')
         self.assertEqual(self.read('00_Plan/02_STATUS.md'), before)
 
+    def test_agent_runs_pi_on_qwen4_with_the_brief_in_the_study_folder(self):
+        r = self.mdv('--agent', '--dry-run', 'what next?')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = json.loads(r.stdout)
+        argv = run['argv']
+        self.assertEqual(run['cwd'], self.study)
+        self.assertEqual(argv[1:3], ['--model', 'qwen4'])
+        brief = argv[argv.index('--append-system-prompt') + 1]
+        self.assertTrue(brief.endswith('agent/STUDY_AGENT.md') and os.path.exists(brief))
+        context = argv[6]
+        self.assertIn('Accountancy: 1 of 4 ticked, finish by 04 Jan 2027, next group 2: Goodwill', context)
+        self.assertIn('Study window today: All of Accountancy (Track A)', context)
+        self.assertEqual(argv[-1], 'what next?')
+        # a pretend pi records how it was started
+        fake = os.path.join(self.home, 'fakepi')
+        with open(fake, 'w') as f:
+            f.write('#!/bin/sh\n{ pwd; printf "%s\\n" "$@"; command -v mdv; } > "$HOME/pi-args"\n')
+        os.chmod(fake, 0o755)
+        self.env['MDV_PI'] = fake
+        r = self.mdv('--agent', '--print', 'hello')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.home, 'pi-args')) as f:
+            got = f.read().split('\n')
+        self.assertEqual(got[0], self.study)
+        self.assertIn('-p', got)
+        self.assertIn('hello', got)
+        self.assertTrue(got[-2].endswith('agent-bin/mdv'))  # the agent can call mdv
+        backups = os.path.join(self.home, '.local/share/mdv-studio/backups')
+        self.assertEqual(sorted(os.listdir(os.path.join(backups, os.listdir(backups)[0]))),
+                         ['02_STATUS.md', '07_COMPLETION_PLAN.md'])
+
+    def test_agent_brief_keeps_the_rules(self):
+        with open(os.path.join(os.path.dirname(MDV), 'agent', 'STUDY_AGENT.md'), encoding='utf-8') as f:
+            brief = f.read()
+        for rule in ('--tick-chapter', '--said', 'tick_status', 'force: true', 'No emojis', '~/study-desk'):
+            self.assertIn(rule, brief)
+        self.assertFalse([c for c in brief if ord(c) >= 0x1F000], 'no emojis in the brief')
+
 
 if __name__ == '__main__':
     unittest.main()

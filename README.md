@@ -37,6 +37,8 @@ tables drawn as boxes, bold and code shown without the raw markers) inside neovi
 | `<Space>h` | heading outline: a list you can jump from (Enter jumps, `q` closes it) |
 | `<Enter>` | open the note or folder linked on this line (`[text](file.md)`) |
 | `<Backspace>` | go back to the page you came from |
+| `<Space>s` | toggle the study agent (`mdv --agent`; `<Alt-s>` closes it from inside) |
+| `<Space>t` | stop the study timer, or start one (asks for the subject) |
 | `<Space>r` | force a re-render right now |
 | `<Space>f` | file explorer of the document's folder |
 | `<Space>o` / `<Space>c` | open / close all folds (reveal / hide details and flashcard answers) |
@@ -47,6 +49,59 @@ tables drawn as boxes, bold and code shown without the raw markers) inside neovi
 `<Space>x` changes only the `- [ ]` / `- [x]` marker in the file on disk. It
 refuses any line that is not a checklist item, and the viewer shows the new state
 within about a second.
+
+## Study desk
+
+```
+mdv --desk            # open the desk; it keeps itself up to date while open
+mdv --desk --print    # the same page as plain text
+```
+
+The desk is one page built from `~/study`:
+
+- **Right now:** the running timer and the time studied today.
+- **Today:** the main work for today's window in `00_Plan/07_COMPLETION_PLAN.md`, the next
+  unticked group in `00_Plan/02_STATUS.md`, today's study-desk plan if there is one, and drills
+  (flashcards due, mistakes due for a redo, papers in the next 14 days).
+- **Progress per subject:** groups ticked, finish-by date, days left, hours timed.
+- **Exam countdown, time by subject, the last 7 days, mistakes and mocks.**
+
+Website numbers come from the study-desk export in `09_Study_Desk_Data/study_desk_export.json`.
+When the export is more than a day old, or the last session in it is old, the page says so and
+shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
+
+| Do this | Command |
+|---|---|
+| Start timing a subject | `mdv --start maths Ch 5` |
+| Stop and log it | `mdv --stop` |
+| What is running, time today | `mdv --timer` |
+| Pomodoro blocks with breaks | `mdv --pomo accounts --work 50 --break 10 --rounds 3` |
+| Log time you did not time | `mdv --log eco 40 Money and banking` |
+| Log a mistake (redo in 3 days) | `mdv --mistake accounts concept "what went wrong" --chapter Goodwill` |
+| Tick a finished chapter group | `mdv --tick-chapter accounts 2 --said "I finished Goodwill"` |
+
+Subjects: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time). Mistake types:
+`concept`, `careless`, `time`, `reading`. Time on this PC is kept in
+`09_Study_Desk_Data/mdv_timer.json`; mistakes in `00_Plan/MISTAKES.md`; every chapter tick, with
+the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
+
+## Study agent
+
+```
+mdv --agent                      # talk to it (or Space s inside the viewer)
+mdv --agent --print "what now?"  # one answer, then exit
+mdv --agent --dry-run            # show the pi command it would run
+```
+
+The agent is `pi` on the local qwen4 model, started in `~/study` with the brief in
+[agent/STUDY_AGENT.md](agent/STUDY_AGENT.md) and a short "right now" summary of the desk. It can
+read and change notes and plan files, log time and mistakes, start and stop the timer, and tick a
+chapter group only when told in the chat that it is finished (through `mdv --tick-chapter`, with
+the words quoted). It reads study-desk through its MCP server and writes there only when asked.
+Before each session every `00_Plan/*.md` file is copied to
+`~/.local/share/mdv-studio/backups/` (the newest 30 copies are kept).
+
+`MDV_PI` picks the pi program (default `~/.local/bin/pi`, then `pi` on PATH).
 
 ## Study folder mode
 
@@ -101,6 +156,13 @@ mdv --print FILE_OR_DIR     render to stdout, no viewer
 mdv --quiz [PATH ...] [--new N]   flashcard quiz
 mdv --due [PATH ...]        flashcard counts
 mdv --toggle SRC LINE       tick/untick the checklist item on a line (used by <Space>x)
+mdv --desk [--print]        the study desk
+mdv --start SUBJECT [topic] | --stop | --timer
+mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
+mdv --log SUBJECT MINUTES [topic]
+mdv --mistake SUBJECT TYPE "text" [--chapter NAME]
+mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "..."   (and --untick-chapter)
+mdv --agent [--print] [--dry-run] [message]
 ```
 
 ## Usage notes
@@ -129,6 +191,7 @@ temporary folders only, never your notes or your flashcard progress. The neovim 
 mdv-studio/
 ├── mdv              # the launcher (python, single file)
 ├── nvim/init.lua    # bundled neovim setup
+├── agent/STUDY_AGENT.md  # the study agent's brief
 ├── SUPERMD.md       # Super-MD syntax reference
 ├── test_mdv.py      # tests
 └── install.sh

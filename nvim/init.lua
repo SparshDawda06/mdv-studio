@@ -282,6 +282,39 @@ function _G.mdv_ai_toggle()
   ai_open()
 end
 
+-- ---------------------------------------------------------------- study agent and timer
+
+-- Space s: the study agent (pi on qwen4 with the study brief; `mdv --agent`). It can read and
+-- change notes and plan files, log time and mistakes, and tick chapters when told they are done.
+function _G.mdv_agent_toggle()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[buf].buftype == 'terminal' and vim.b[buf].mdv_agent then
+      vim.api.nvim_win_close(win, true)
+      return
+    end
+  end
+  vim.cmd('belowright 18new')
+  vim.fn.termopen({ bin, '--agent' })
+  vim.b.mdv_agent = true
+  vim.cmd('startinsert')
+end
+
+-- Space t: stop the running study timer, or start one (asks for the subject).
+function _G.mdv_timer_toggle()
+  local status = vim.fn.system({ bin, '--timer' })
+  if status:match('^No timer running') then
+    local subj = vim.fn.input('Start timer for (accounts, maths, english, eco, bst) and topic: ')
+    if vim.trim(subj) == '' then return end
+    local args = { bin, '--start' }
+    for word in subj:gmatch('%S+') do table.insert(args, word) end
+    local out = vim.fn.system(args)
+    vim.notify(vim.trim(out), vim.v.shell_error == 0 and vim.log.levels.INFO or vim.log.levels.ERROR)
+  else
+    vim.notify(vim.trim(vim.fn.system({ bin, '--stop' })))
+  end
+end
+
 -- ---------------------------------------------------------------- checklists, links, outline
 
 -- Tick or untick the `- [ ]` item on the current line. The change is written to
@@ -348,6 +381,10 @@ end
 -- ---------------------------------------------------------------- global keymaps
 
 vim.keymap.set('n', '<leader>a', function() _G.mdv_ai_toggle() end, { desc = 'mdv: toggle AI panel (pi)' })
+vim.keymap.set('n', '<leader>s', function() _G.mdv_agent_toggle() end, { desc = 'mdv: toggle the study agent' })
+vim.keymap.set('n', '<leader>t', function() _G.mdv_timer_toggle() end, { desc = 'mdv: start or stop the study timer' })
+-- inside the agent panel, Alt-s closes it
+vim.keymap.set('t', '<A-s>', [[<C-\><C-n><cmd>lua _G.mdv_agent_toggle()<cr>]], { desc = 'mdv: close the study agent' })
 -- inside the pi panel, Alt-a closes it (plain space-a is typing for pi)
 vim.keymap.set('t', '<A-a>', [[<C-\><C-n><cmd>lua _G.mdv_ai_toggle()<cr>]], { desc = 'mdv: close AI panel' })
 
