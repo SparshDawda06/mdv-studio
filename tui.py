@@ -518,7 +518,7 @@ def board_rows(D, at):
     now_s = next((s for s in B['by_exam'] if s['state'] in ('on track', 'behind')), None)
     if now_s and now_s['need_h'] is not None:
         real = B['week_hours_per_day']
-        L.append([('  Timed in the last 7 days: ', 'dim'),
+        L.append([('  Timed in the 7 days before today: ', 'dim'),
                   (f'{mdv.hm(B["week_minutes"])} ({real:.1f} h a day)', 'ok' if real >= now_s['need_h'] else 'due'),
                   (f' · {now_s["name"]} needs {now_s["need_h"]:.1f}', 'dim')])
     L += ['', head('Exams', 'date, days left, days since the exam before'), '']

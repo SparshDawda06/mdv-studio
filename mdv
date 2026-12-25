@@ -2037,7 +2037,7 @@ def board_markdown(B, base=None):
     now_s = next((s for s in B['by_exam'] if s['state'] in ('on track', 'behind')), None)
     if now_s and now_s['need_h'] is not None:
         real = B['week_hours_per_day']
-        L.append(f'In the last 7 days you timed {hm(B["week_minutes"])} in all ({real:.1f} hours a day); '
+        L.append(f'In the 7 days before today you timed {hm(B["week_minutes"])} in all ({real:.1f} hours a day); '
                  f'{now_s["name"]} needs {now_s["need_h"]:.1f} hours a day.'
                  + (' Time every block (`mdv --start`), or the pace numbers here cannot help you.' if real < now_s['need_h'] else ''))
     L += ['', '| Subject | Exam | Countdown | Groups left | Finish by | Status |', '|---|---|---|---|---|---|']
@@ -2586,7 +2586,7 @@ def run_agent(message='', print_mode=False, dry=False):
         sys.exit(f'mdv: the agent brief is missing: {brief}')
     backup = None if dry else backup_plan()
     argv = [pi or 'pi', '--model', 'qwen4', '--append-system-prompt', brief,
-            '--append-system-prompt', agent_context(backup)]
+            '--append-system-prompt', agent_context('not made (this is a dry run)' if dry else backup)]
     if print_mode:
         argv += ONE_QUESTION
     if message:

@@ -236,7 +236,7 @@ class Desk(unittest.TestCase):
         self.assertIn('0.8 h a day keeps it on time', out)  # 9 h for 3 groups left, over 25 Dec..4 Jan
         self.assertIn('next paper Sat 2 Jan 2027 (8 days): MOCK_01', out)
         self.assertIn('About 15 hours of chapter study are left', out)  # 6 h + 9 h
-        self.assertIn('you timed 0 min in all (0.0 hours a day); Accountancy needs 0.8 hours a day. Time every block', out)
+        self.assertIn('In the 7 days before today you timed 0 min in all (0.0 hours a day); Accountancy needs 0.8 hours a day. Time every block', out)
         self.mdv('--log', 'accounts', '120', today='2026-12-24', now='2026-12-24T20:00:00')
         self.assertIn('you timed 2 h 00 min in all (0.3 hours a day)', self.countdown('2026-12-25'))
         top = self.mdv('--desk', '--print').stdout.split('Right now')[0]
@@ -321,6 +321,13 @@ class Desk(unittest.TestCase):
         self.assertEqual(data['running']['subject'], 'eco')
         self.assertEqual([(s['subject'], s['minutes']) for s in data['sessions']],
                          [('accounts', 90.0), ('english', 40.0)])
+
+    def test_log_refuses_minutes_that_are_no_number(self):
+        for bad in ('nan', 'inf', '0', '-5', 'ten'):
+            r = self.mdv('--log', 'eco', bad)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn('minutes must be', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.study, '09_Study_Desk_Data', 'mdv_timer.json')))
 
     def test_bad_subject_and_damaged_timer_file(self):
         r = self.mdv('--start', 'chemistry')
@@ -644,6 +651,7 @@ class Desk(unittest.TestCase):
         context = argv[6]
         self.assertIn('Accountancy: 1 of 4 ticked, finish by 04 Jan 2027, next group 2: Goodwill', context)
         self.assertIn('Study window today: All of Accountancy (Track A)', context)
+        self.assertIn('before this session: not made (this is a dry run)', context)
         self.assertEqual(argv[-1], 'what next?')
         # a pretend pi records how it was started
         fake = os.path.join(self.home, 'fakepi')
