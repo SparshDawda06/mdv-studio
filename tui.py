@@ -13,7 +13,8 @@ up and down arrows) scroll, PgUp and PgDn page, g and G go to the top and the
 bottom. 1 to 5 start a subject timer on the Study tab, x stops, p starts a
 pomodoro, L logs minutes. On Plan, t ticks a chapter (it asks for your words).
 On Practice, f fixes a mistake, m logs one, c runs the flashcard quiz. On
-Library, Enter opens a folder or a note in neovim, u goes up.
+Library, Enter opens a folder or a note in neovim, u goes up. Esc cancels any
+question these keys ask at the bottom, and nothing changes.
 
 a opens the AI panel on any tab: pi on the local qwen4 with the study brief and
 the text of the tab you are on. Press i or Enter, type a question, Enter sends; the answer
@@ -77,6 +78,7 @@ HELP = [
                   'A   the full interactive agent, then back here']),
     ('Moving around', ['h l   previous and next tab (also arrows, Tab)', 'j k   scroll (also up and down arrows)',
                        'PgUp PgDn   a page (also Ctrl-U, Ctrl-D, Space)', 'g G   top and bottom (also Home, End)',
+                       'Esc   cancel a question at the bottom (nothing changes)',
                        '?   this page · q   leave']),
 ]
 
@@ -158,11 +160,15 @@ def put(win, y, x, row, width, fill=None):
     if width <= 0:
         return
     pieces = [(row, '')] if isinstance(row, str) else row
+    cut = sum(len(t) for t, _ in pieces) > width  # a cut row ends in … so it does not look whole
     used = 0
     for text, style in pieces:
         if used >= width:
             break
         text = text[:width - used]
+        if cut and used + len(text) == width and text.strip():
+            text = text[:-1] + '…'
+
         try:
             win.addstr(y, x + used, text, ATTR.get(style, 0))
         except curses.error:
@@ -322,7 +328,7 @@ def plan_rows(D, at):
                 done = p.get('done')
                 L.append([('  [x] ' if done else '  [ ] ', 'ok' if done else 'due'),
                           (f'{mdv.desk_name(p.get("subject"))}: ', 'dim' if done else 'acc'),
-                          (text[:90], 'dim' if done else '')])
+                          (text, 'dim' if done else '')])
             L.append('')
     L += [head('Next unticked group per subject', 't ticks one, with your words'), '']
     for key in mdv.SUBJECT_ORDER:
@@ -330,7 +336,7 @@ def plan_rows(D, at):
         nxt = next((x for x in g if not x['done']), None)
         if nxt:
             n = g.index(nxt) + 1
-            L.append([(f'  {mdv.desk_name(key):<18}', 'acc'), (f'group {n:<3}', 'dim'), (clean(nxt['text'])[:90], '')])
+            L.append([(f'  {mdv.desk_name(key):<18}', 'acc'), (f'group {n:<3}', 'dim'), (clean(nxt['text']), '')])
         elif g:
             L.append([(f'  {mdv.desk_name(key):<18}', 'acc'), ('all groups ticked', 'ok')])
     return L
@@ -383,6 +389,14 @@ def history_rows(D, at):
     for s in D['timer']['sessions']:
         per_day.setdefault(s.get('day', ''), {})[s['subject']] = \
             per_day.get(s.get('day', ''), {}).get(s['subject'], 0) + mdv.session_minutes(s)
+    run = D['timer'].get('running')
+    live = 0
+    if run and run.get('kind') != 'break' and run.get('subject'):  # the running timer counts, as on Study
+        start = datetime.datetime.fromisoformat(run['start'])
+        live = max(0, (at - max(start, datetime.datetime.combine(at.date(), datetime.time()))).total_seconds() / 60)
+        if live:
+            today = per_day.setdefault(at.date().isoformat(), {})
+            today[run['subject']] = today.get(run['subject'], 0) + live
     days = sorted(d for d in per_day if d)[-7:]
     if not days:
         L.append([('No study days recorded yet.', 'dim')])
@@ -399,6 +413,8 @@ def history_rows(D, at):
     week = sum(sum(per_day[d].values()) for d in days)
     L += ['', [(f'Total over these {len(days)} days: ', 'dim'), (f'{mdv.hm(week)}', 'ok'),
                (f' ({week / 60:.1f} hours)', 'dim')]]
+    if live:
+        L.append([(f'Today includes the running {mdv.desk_name(run["subject"])} timer ({mdv.hm(live)} so far).', 'dim')])
     return L
 
 
@@ -427,10 +443,16 @@ def practice_rows(D, cards, srs, at):
 
 
 def library_rows(D, stack, at_idx):
+    while stack and not os.path.isdir(stack[-1]):  # a folder moved or deleted meanwhile
+        stack.pop()
     cur = stack[-1] if stack else mdv.default_study()
     L = [head('Library', cur.replace(str(os.path.expanduser('~')), '~', 1)), '']
     dirs, files = [], []
-    for name in sorted(os.listdir(cur)):
+    try:
+        names = sorted(os.listdir(cur))
+    except OSError as e:
+        return L + [[(f'Cannot open this folder: {e.strerror or e}', 'late')]], [], []
+    for name in names:
         full = os.path.join(cur, name)
         if name.startswith('.') or name.startswith('_'):
             continue
@@ -446,6 +468,8 @@ def library_rows(D, stack, at_idx):
         else:
             L.append([('   ', ''), ('[dir] ' if is_dir else '[note]', 'faint'),
                       (f' {name}{"/" if is_dir else ""}', 'acc' if is_dir else '')])
+    if not entries:
+        L.append([('   No folders or notes here.', 'dim')])
     if stack:
         L += ['', [('u goes up.', 'dim')]]
     return L, dirs, files
@@ -454,32 +478,74 @@ def library_rows(D, stack, at_idx):
 # ---------------------------------------------------------------- actions
 
 def captured(fn, *a, **k):
-    """Run an mdv function that prints, and return (output, result)."""
+    """Run an mdv function that prints, and return (output, result). Nothing it prints may
+    reach the terminal: a stray line scrolls the whole curses screen up by one row."""
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         result = fn(*a, **k)
     return buf.getvalue().strip(), result
 
 
+def one_line(text):
+    """A message for the one-line footer: newlines and runs of spaces become single spaces."""
+    return ' '.join(str(text or '').split())
+
+
+def act(state, fn, *a, pick=None, **k):
+    """Run an mdv action for a key: its output (or its refusal) goes in the footer, never on
+    the terminal. pick(output) chooses the words to show; the default is all of it."""
+    try:
+        out, result = captured(fn, *a, **k)
+    except SystemExit as e:
+        state['msg'] = one_line(e.code) or 'refused.'
+        return None
+    except OSError as e:
+        state['msg'] = one_line(f'mdv: {e}')
+        return None
+    state['msg'] = one_line(pick(out) if pick else out) or 'done.'
+    return result
+
+
+class Cancel(Exception):
+    """Esc in a question: the action stops and nothing changes."""
+
+
 def ask(stdscr, label):
-    """A one-line question at the bottom. It waits for Enter (the live redraw pauses meanwhile)."""
+    """A one-line question at the bottom. Enter answers, Esc cancels (raises Cancel).
+    The live redraw pauses meanwhile."""
     h, w = stdscr.getmaxyx()
-    stdscr.move(h - 2, 0)
-    stdscr.clrtoeol()
-    stdscr.addnstr(h - 2, 0, (label + ' ')[:w - 1], w - 1, curses.A_REVERSE)
-    stdscr.refresh()
+    label = label.rstrip() + ' '
+    text = ''
     stdscr.timeout(-1)
-    curses.echo()
     curses.curs_set(1)
     try:
-        s = stdscr.getstr(h - 2, min(len(label) + 1, w - 2), 200).decode('utf-8', 'replace').strip()
-    except Exception:
-        s = ''
+        while True:
+            room = max(1, w - 1 - len(label))
+            shown = text[-room:]
+            put(stdscr, h - 2, 0, [(label, 'msg'), (shown, 'sel')], w - 1, fill='sel')
+            put(stdscr, h - 1, 0, [(' Enter', 'fkey'), (' answers   ', 'foot'), ('Esc', 'fkey'),
+                                   (' cancels', 'foot')], w, fill='bar')
+            stdscr.move(h - 2, min(w - 2, len(label) + len(shown)))
+            stdscr.refresh()
+            try:
+                k = stdscr.get_wch()
+            except curses.error:
+                continue
+            if k in ('\x1b', 27):
+                raise Cancel()
+            if k in ('\n', '\r', 10, 13, curses.KEY_ENTER):
+                return text.strip()
+            if k in ('\x7f', '\b', 127, 8, curses.KEY_BACKSPACE):
+                text = text[:-1]
+            elif k in ('\x15', 21):  # Ctrl-U clears
+                text = ''
+            elif k == curses.KEY_RESIZE:
+                h, w = stdscr.getmaxyx()
+            elif isinstance(k, str) and k.isprintable() and len(text) < 300:
+                text += k
     finally:
-        curses.noecho()
         curses.curs_set(0)
         stdscr.timeout(TICK_MS)
-    return s
 
 
 def mdv_bin():
@@ -599,7 +665,7 @@ class Agent:
             line = raw.decode('utf-8', 'replace').rstrip()
             if line and 'creating a new session' not in line:
                 self.err.append(line)
-                del self.err[:-5]
+                del self.err[:-20]
 
     def drain(self):
         """Move streamed events into the transcript. True when something changed."""
@@ -622,8 +688,9 @@ class Agent:
                 if self.log and self.log[-1] == ['ai', '']:
                     self.log.pop()
                 if val not in (0, None) and val != -signal.SIGTERM:
-                    self.log.append(['err', f'pi stopped (code {val}). '
-                                     + (' / '.join(self.err[-2:]) if self.err else '')])
+                    # pi's own "Error: ..." line says what went wrong; the lines after it are doc paths
+                    said = [x for x in self.err if x.lstrip().lower().startswith('error')] or self.err[-2:]
+                    self.log.append(['err', f'pi stopped (code {val}). ' + ' / '.join(said[:2])])
                 self.proc = None
 
     def stop(self):
@@ -699,6 +766,9 @@ def loop(stdscr):
         if tab == 'Practice':
             return practice_rows(D, cards, srs, at)
         rows_, dirs, files = library_rows(D, state['stack'], state['lib_at'])
+        if state['lib_at'] >= len(dirs) + len(files) > 0:  # a note went away: keep a real selection
+            state['lib_at'] = len(dirs) + len(files) - 1
+            rows_, dirs, files = library_rows(D, state['stack'], state['lib_at'])
         state['lib'] = (dirs, files)
         return rows_
 
@@ -737,10 +807,14 @@ def loop(stdscr):
         return None
 
     def tab_bar(w):
-        pieces = [(' mdv study desk ', 'brand'), (' ', 'bar')]
-        for i, t in enumerate(TABS):
-            pieces.append((f' {t} ', 'tabon' if i == state['tab'] else 'taboff'))
-            pieces.append((' ', 'bar'))
+        # narrow screens drop the title, then shorten the names, so the tab you are on shows
+        for brand, cut in ((True, None), (False, None), (False, 4), (False, 2)):
+            pieces = [(' mdv study desk ', 'brand'), (' ', 'bar')] if brand else []
+            for i, t in enumerate(TABS):
+                pieces.append((f' {t[:cut]} ', 'tabon' if i == state['tab'] else 'taboff'))
+                pieces.append(('' if cut == 2 else ' ', 'bar'))
+            if sum(len(t) for t, _ in pieces) <= w:
+                break
         run = data()[0]['timer'].get('running')
         at = mdv.now()
         right, rstyle = f'{at:%H:%M:%S} ', 'foot'
@@ -944,67 +1018,105 @@ def loop(stdscr):
 
 
 def tab_key(stdscr, state, k):
-    """The keys that belong to one tab. Returns an action that needs the TUI closed, or None."""
+    """The keys that belong to one tab. Returns an action that needs the TUI closed, or None.
+    Esc in any question cancels the action and changes nothing."""
+    try:
+        return _tab_key(stdscr, state, k)
+    except Cancel:
+        state['msg'] = 'Cancelled. Nothing changed.'
+        return None
+
+
+def started_msg(out):
+    """timer_start's words, with the TUI key instead of the command line."""
+    return out.replace('Stop it with: mdv --stop', 'x stops it.')
+
+
+def ticked_msg(out):
+    """tick_chapter prints the file and line, then before and after; show the after."""
+    lines = out.splitlines()
+    after = next((x.split('after:', 1)[1] for x in lines if x.strip().startswith('after:')), None)
+    if after is None:
+        return out  # 'Already ticked: ...' and the like
+    return 'Ticked: ' + clean(after.strip().lstrip('-').strip().replace('[x]', '', 1))
+
+
+def _tab_key(stdscr, state, k):
     tab = TABS[state['tab']]
     if tab == 'Study':
         if k in range(ord('1'), ord('5') + 1):
             key = mdv.SUBJECT_ORDER[k - ord('1')]
-            topic = ask(stdscr, f'topic for {mdv.desk_name(key)} (Enter for none): ')
-            out, _ = captured(mdv.timer_start, key, topic)
-            state['msg'] = out.splitlines()[-1] if out else 'started.'
+            run = data()[0]['timer'].get('running') or {}
+            note = ''
+            if run.get('subject') == key and run.get('kind') != 'break':
+                note = f' (restarts the running {mdv.desk_name(key)} timer)'
+            elif run.get('subject') and run.get('kind') != 'break':
+                note = f' (stops {mdv.desk_name(run["subject"])} first)'
+            topic = ask(stdscr, f'{mdv.desk_name(key)}{note}: topic, Enter for none, Esc cancels:')
+            act(state, mdv.timer_start, key, topic, pick=started_msg)
         elif k == ord('x'):
-            out, _ = captured(mdv.timer_stop)
-            state['msg'] = out.splitlines()[-1] if out else 'stopped.'
+            act(state, mdv.timer_stop)
         elif k == ord('p'):
             run = data()[0]['timer'].get('running') or {}
             here = run.get('subject') if run.get('subject') in mdv.SUBJECT_ORDER else mdv.SUBJECT_ORDER[0]
-            said = ask(stdscr, f'pomodoro subject, 1-5 or a name (Enter for {mdv.desk_name(here)}): ')
+            said = ask(stdscr, f'pomodoro subject, 1-5 or a name (Enter for {mdv.desk_name(here)}):')
             try:
                 if said.isdigit() and 1 <= int(said) <= len(mdv.SUBJECT_ORDER):
                     return ('pomo', mdv.SUBJECT_ORDER[int(said) - 1])
                 return ('pomo', mdv.subject_key(said) if said else here)
             except SystemExit as e:
-                state['msg'] = str(e.code)
+                state['msg'] = one_line(e.code)
         elif k == ord('L'):
             try:
-                key = mdv.subject_key(ask(stdscr, 'subject (accounts, maths, english, eco, bst): '))
-                mins = mdv.minutes_arg(ask(stdscr, 'minutes: '), 'minutes')
-                out, _ = captured(mdv.timer_log, key, mins)
-                state['msg'] = out.splitlines()[-1] if out else 'logged.'
+                key = mdv.subject_key(ask(stdscr, 'log time for which subject (accounts, maths, english, eco, bst):'))
+                mins = mdv.minutes_arg(ask(stdscr, f'minutes of {mdv.desk_name(key)}:'), 'minutes')
             except SystemExit as e:
-                state['msg'] = str(e.code)
+                state['msg'] = one_line(e.code)
+                return None
+            act(state, mdv.timer_log, key, mins, pick=lambda o: o.splitlines()[-1] if o else '')
     elif tab == 'Plan':
         if k == ord('t'):
             try:
-                key = mdv.subject_key(ask(stdscr, 'subject (accounts, maths, english, eco, bst): '))
-                num = ask(stdscr, 'group number: ')
-                said = ask(stdscr, 'what did you say? (your own words): ')
-                out, _ = captured(mdv.tick_chapter, key, num, said, done=True)
-                state['msg'] = out.splitlines()[0] if out else 'ticked.'
+                key = mdv.subject_key(ask(stdscr, 'tick which subject (accounts, maths, english, eco, bst):'))
             except SystemExit as e:
-                state['msg'] = str(e.code)
+                state['msg'] = one_line(e.code)
+                return None
+            num = ask(stdscr, f'{mdv.desk_name(key)} group number (or words from its name):')
+            said = ask(stdscr, 'what did you say? (your own words):')
+            if not said:
+                state['msg'] = 'A tick needs your own words about what you finished. Nothing was ticked.'
+                return None
+            act(state, mdv.tick_chapter, key, num, said, done=True, pick=ticked_msg)
     elif tab == 'Practice':
         if k == ord('f'):
-            n_line = ask(stdscr, 'mistake number to fix: ')
+            open_m = [m for m in data()[0]['mistakes'] if not m['fixed']]
+            if not open_m:
+                state['msg'] = 'No open mistakes to fix.'
+                return None
+            n_line = ask(stdscr, f'mistake number to fix (1 to {len(open_m)}):')
             try:
                 idx = int(n_line) - 1
-                open_m = [m for m in data()[0]['mistakes'] if not m['fixed']]
-                if 0 <= idx < len(open_m):
-                    mdv.toggle_checkbox(mdv.mistakes_path(), open_m[idx]['line'])
-                    state['msg'] = f'fixed mistake {idx + 1}.'
-                else:
-                    state['msg'] = 'no such mistake.'
             except ValueError:
-                state['msg'] = 'a number, please.'
+                state['msg'] = 'A number, please. Nothing changed.'
+                return None
+            open_m = [m for m in data()[0]['mistakes'] if not m['fixed']]  # fresh, in case it changed
+            if 0 <= idx < len(open_m):
+                m = open_m[idx]
+                act(state, mdv.toggle_checkbox, mdv.mistakes_path(), m['line'])
+                if state['msg'] == 'ticked':
+                    state['msg'] = f'Fixed mistake {idx + 1}: {mdv.desk_name(m["subject"])}, {m["text"][:60]}'
+            else:
+                state['msg'] = f'No mistake {n_line}. Nothing changed.'
         elif k == ord('m'):
             try:
-                key = mdv.subject_key(ask(stdscr, 'subject: '))
-                mtype = ask(stdscr, 'type (concept, careless, time, reading): ')
-                text = ask(stdscr, 'what went wrong: ')
-                out, _ = captured(mdv.add_mistake, key, mtype.lower(), text)
-                state['msg'] = out.splitlines()[-1] if out else 'logged.'
+                key = mdv.subject_key(ask(stdscr, 'mistake in which subject (accounts, maths, english, eco, bst):'))
             except SystemExit as e:
-                state['msg'] = str(e.code)
+                state['msg'] = one_line(e.code)
+                return None
+            mtype = ask(stdscr, 'type (concept, careless, time, reading):')
+            text = ask(stdscr, 'what went wrong:')
+            act(state, mdv.add_mistake, key, mtype.lower(), text,
+                pick=lambda o: 'Logged: ' + clean(o.splitlines()[-1].lstrip('- [ ]')) if o else '')
         elif k == ord('c'):
             return ('quiz',)
     elif tab == 'Library':
@@ -1020,8 +1132,12 @@ def tab_key(stdscr, state, k):
                     return ('note', full)
         elif k == ord('u'):
             if state['stack']:
-                state['stack'].pop()
-            state['top'] = 0; state['lib_at'] = 0
+                left = os.path.basename(state['stack'].pop())
+                _, dirs, _ = library_rows(None, state['stack'], 0)
+                state['lib_at'] = dirs.index(left) if left in dirs else 0  # back on the folder you left
+            else:
+                state['lib_at'] = 0
+            state['top'] = 0
     return None
 
 
@@ -1044,6 +1160,11 @@ def main():
                 break
             if not action:
                 break
+            sys.stdout.write('\033[H\033[2J')  # a clean screen, not the last TUI frame or run
+            sys.stdout.flush()
+            back = {'quiz': 'Back from the quiz.', 'pomo': 'Back from the pomodoro.',
+                    'agent': 'Back from the agent.'}
+            STATE['msg'] = back.get(action[0], '')
             try:
                 if action[0] == 'note':
                     subprocess.run([mdv_bin(), action[1]])
