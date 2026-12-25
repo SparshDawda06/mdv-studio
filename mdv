@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import signal
+import threading
 import time
 import urllib.parse
 
@@ -2328,6 +2329,150 @@ def agent_shim():
     return shim
 
 
+# One question, one answer (--print and the panel): the form of the ask_user add-on needs pi's own screen and always
+# failed there, after a turn in the line. Without it the agent asks in its answer.
+ONE_QUESTION = ['-p', '--exclude-tools', 'ask_user']
+
+
+def agent_env(one_question=False):
+    """What the study agent's pi gets from the terminal it is started in.
+
+    A program started from inside another pi chat (the orch home page, My Qwen, or a chat that one of
+    them started) inherits that chat's settings. The study agent then opened that chat's pi folder: no
+    tools, so it could not read the plan or tick a chapter. Those settings stay out."""
+    env = dict(os.environ)
+    if env.get('PI_CODING_AGENT'):  # pi's own mark on everything it starts
+        env = {k: v for k, v in env.items() if not k.startswith('PI_')}
+    env['MDV_BIN'] = os.path.realpath(__file__)
+    try:
+        env['PATH'] = agent_shim() + os.pathsep + env.get('PATH', '')
+    except OSError:
+        pass  # the brief also gives the full path
+    # Many chats ask Qwen. pi waits an hour for its turn, but its context add-on (billion-context) gives up
+    # after 12 minutes and goes to the end of the line; it gets the same hour.
+    env.setdefault('BILI_UPSTREAM_TIMEOUT_MS', '3600000')
+    if one_question:  # else the memory add-on asks Qwen for a summary after every single answer
+        env.setdefault('PI_MEMORY_EXIT_SUMMARY', '0')
+    return env
+
+
+def qwen_line():
+    """Who else is asking Qwen now ('My Qwen in ~/study'), or '' when nobody says so. Only reads the
+    small notes that Sparsh's Qwen chats keep about whose turn it is (Orchistrator/qwen/extensions)."""
+    notes = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'orch-live')
+    turn = os.environ.get('ORCH_TURN') or os.path.expanduser('~/Orchistrator/qwen/state/turn.lock')
+
+    def note(path):
+        try:
+            with open(path, encoding='utf-8') as f:
+                n = json.load(f)
+            return n if isinstance(n, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    for place in (turn, f'{turn}.2', f'{turn}.3', f'{turn}.4'):  # a few chats can have a turn at the same time
+        try:
+            pid = int(note(place)['pid'])
+            os.kill(pid, 0)  # a note of a program that is gone says nothing
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+        return str(note(os.path.join(notes, f'{pid}.json')).get('who') or 'another chat')
+    try:
+        files = sorted(os.listdir(notes))
+    except OSError:
+        return ''
+    for n in (note(os.path.join(notes, f)) for f in files):
+        at = n.get('at')
+        if n.get('kind') in ('thinking', 'writing') and isinstance(at, (int, float)) and time.time() - at < 3:
+            return str(n.get('who') or 'another chat')
+    return ''
+
+
+def waiting_words(secs):
+    """Why there is no word from Qwen yet, for the panel and for --print."""
+    who = qwen_line()
+    return (f'No words yet after {secs} s. All chats share one Qwen'
+            + (f', and {who} is asking too.' if who else ', and it may be busy with another one.'))
+
+
+def failed_words(said):
+    """pi's error in plain words, with pi's own words after it."""
+    s = said.lower()
+    if re.search(r'econnrefused|connect-refused|connection error', s):
+        what = 'Qwen is away: the program in front of it (the gateway) is not running.'
+    elif re.search(r'timeout|timed out', s):
+        what = 'Qwen was busy with other chats for so long that this question lost its place.'
+    elif re.search(r'\b503\b|loading', s):
+        what = 'Qwen is still starting.'
+    elif re.search(r'\b429\b', s):
+        what = 'Qwen is busy and takes no more questions now.'
+    elif re.search(r'finish_reason|terminated|socket|reset', s):
+        what = 'The answer broke off: the line to Qwen was cut.'
+    elif re.search(r'\b50[024]\b|fetch failed', s):
+        what = 'Qwen is away: its engine is paused or starting again.'
+    elif 'abort' in s:
+        what = 'The answer was stopped from outside.'
+    else:
+        what = 'Qwen could not answer.'
+    return f'{what} (pi says: {" ".join(said.split())[:200]})'
+
+
+# Printed on every run, also when all is well; two chats took it for the reason of a failure.
+HARMLESS = 'the request rides without host msgids'
+
+
+def print_agent(argv, env):
+    """--print: one answer on stdout. While Qwen is busy, and when no answer comes, stderr says why."""
+    p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    began, words, said, stopped = time.time(), [], [], []
+
+    def answer():
+        for raw in p.stdout:
+            words.extend(raw.split()[:1])
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+
+    def errors():
+        for raw in p.stderr:
+            line = raw.decode('utf-8', 'replace').rstrip()
+            if line and HARMLESS not in line:
+                said.append(line)
+                print(line, file=sys.stderr, flush=True)
+
+    def stop(num, _frame):  # Ctrl-C, or a time limit such as `timeout 120 mdv --agent --print ...`
+        stopped.append((num, time.time()))
+        p.terminate()
+
+    def tell(text):
+        print('mdv: ' + text, file=sys.stderr, flush=True)
+    for num in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(num, stop)
+    readers = [threading.Thread(target=f, daemon=True) for f in (answer, errors)]
+    for r in readers:
+        r.start()
+    minute = 1
+    while True:
+        try:
+            code = p.wait(1)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if stopped and time.time() - stopped[0][1] > 10:
+            p.kill()
+        elif not stopped and not words and time.time() - began >= 60 * minute:
+            tell(waiting_words(60 * minute) + ' Still waiting.')
+            minute += 1
+    for r in readers:
+        r.join(2)
+    if stopped:
+        tell(f'stopped after {int(time.time() - began)} s' + ('.' if words else
+             ' without an answer. All chats share one Qwen, so a question can stand in line for minutes. '
+             'That is no fault of pi or its add-ons; it needs more time.'))
+        return 128 + stopped[0][0]
+    if code or not words:
+        tell(failed_words(' / '.join(said[-2:]) or f'code {code}') if code else 'Qwen ended without an answer. Ask again.')
+    return code if code >= 0 else 128 - code
+
+
 def run_agent(message='', print_mode=False, dry=False):
     """Start pi on the local qwen4 model with the study brief, in the study folder."""
     pi = find_pi()
@@ -2340,21 +2485,19 @@ def run_agent(message='', print_mode=False, dry=False):
     argv = [pi or 'pi', '--model', 'qwen4', '--append-system-prompt', brief,
             '--append-system-prompt', agent_context(backup)]
     if print_mode:
-        argv.append('-p')
+        argv += ONE_QUESTION
     if message:
         argv.append(message)
     cwd = default_study()
     if dry:
         print(json.dumps({'cwd': cwd, 'argv': argv}, indent=1, ensure_ascii=False))
         return
-    env = dict(os.environ, MDV_BIN=os.path.realpath(__file__))
-    try:
-        env['PATH'] = agent_shim() + os.pathsep + env.get('PATH', '')
-    except OSError:
-        pass  # the brief also gives the full path
+    env = agent_env(one_question=print_mode)
     os.makedirs(cwd, exist_ok=True)
     os.chdir(cwd)
     try:
+        if print_mode:
+            sys.exit(print_agent(argv, env))
         os.execve(argv[0], argv, env)
     except OSError as e:
         sys.exit(f'mdv: could not start {argv[0]}: {e}')
