@@ -6,7 +6,13 @@
     mdv --print FILE.md     render to stdout (no viewer; also used for pipes)
     mdv --quiz [PATH...]    flashcard quiz from `? Q :: A` lines (--new N caps new cards)
     mdv --due [PATH...]     how many flashcards are due / new / weak
-    mdv --desk              study-desk dashboard: plan, exam countdown, time and cards
+    mdv --desk              study desk: today, progress per subject, timer, exams, cards
+    mdv --start SUBJ [topic]  start the study stopwatch (--stop ends and logs it, --timer shows it)
+    mdv --pomo SUBJ [topic] pomodoro blocks with breaks (--work 50 --break 10 --rounds 4)
+    mdv --log SUBJ MIN      log study that was not timed
+    mdv --mistake SUBJ TYPE TEXT   add a line to 00_Plan/MISTAKES.md (redo in 3 days)
+    mdv --tick-chapter SUBJ N --said "..."   tick one group in 02_STATUS.md (Sparsh's word only)
+    mdv --agent [message]   the study agent (pi on local qwen4) that can run all of the above
     mdv --toggle SRC LINE   tick or untick the `- [ ]` item on SRC line LINE
     mdv --render SRC VIEW   one-shot render (used internally)
     mdv --watch SRC VIEW    background watcher: re-render VIEW when SRC changes
@@ -15,7 +21,9 @@
 Environment overrides (mostly for tests):
     MDV_SRS=path      flashcard state file (default ~/.local/share/mdv-studio/srs.json)
     MDV_TODAY=YYYY-MM-DD  pretend today's date for the due logic
-    MDV_STUDY=dir     default folder for --quiz / --due (default ~/study)
+    MDV_STUDY=dir     default folder for --quiz / --due / --desk (default ~/study)
+    MDV_NOW=YYYY-MM-DDTHH:MM  pretend the time for the timer
+    MDV_PI=path       the pi program for --agent (default ~/.local/bin/pi, then pi on PATH)
 """
 import datetime
 import hashlib
@@ -694,15 +702,25 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --quiz [FILE_OR_DIR ...] [--new N]
        mdv --due [FILE_OR_DIR ...]
        mdv --desk [--print]
+       mdv --start SUBJECT [topic] | --stop | --timer
+       mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
+       mdv --log SUBJECT MINUTES [topic]
+       mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]
+       mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"
+       mdv --agent [--print] [--dry-run] [message]
 """
+
+
+VALUE_FLAGS = {'--new': '20', '--work': '50', '--break': '10', '--rounds': '4',
+               '--chapter': '', '--said': ''}
 
 
 def parse_args(argv):
     flags, vals, pos = set(), {}, []
     it = iter(argv)
     for a in it:
-        if a == '--new':
-            vals['new'] = next(it, '20')
+        if a in VALUE_FLAGS:
+            vals[a[2:]] = next(it, VALUE_FLAGS[a])
         elif a.startswith('--'):
             flags.add(a)
         else:
@@ -717,50 +735,679 @@ def number(text, what):
         sys.exit(f'mdv: {what} must be a number, not {text!r}')
 
 
+def minutes_arg(text, what):
+    try:
+        v = float(text)
+    except ValueError:
+        sys.exit(f'mdv: {what} must be a number, not {text!r}')
+    if v <= 0:
+        sys.exit(f'mdv: {what} must be more than 0')
+    return v
+
+
 def default_study():
     return os.path.expanduser(os.environ.get('MDV_STUDY', '~/study'))
 
 
-# ---------------------------------------------------------------- study-desk dashboard
+# ---------------------------------------------------------------- study desk: subjects and files
 
 DESK_NAMES = {"accounts": "Accountancy", "english": "English Core", "maths": "Applied Maths",
-              "eco": "Economics", "bst": "Business Studies"}
+              "eco": "Economics", "bst": "Business Studies", "other": "Other"}
+# words Sparsh (or the agent) may type for each subject
+SUBJECT_WORDS = {
+    'accounts': ('accounts', 'accountancy', 'account', 'acc', 'accts'),
+    'maths': ('maths', 'math', 'applied', 'applied maths', 'appliedmaths', 'am'),
+    'english': ('english', 'eng', 'english core'),
+    'eco': ('eco', 'economics', 'econ', 'economy'),
+    'bst': ('bst', 'bs', 'business', 'business studies', 'businessstudies'),
+    'other': ('other',),
+}
+SUBJECT_ORDER = ['accounts', 'maths', 'english', 'eco', 'bst']
+MISTAKE_TYPES = ('concept', 'careless', 'time', 'reading')
+MONTHS = {m: i + 1 for i, m in enumerate(
+    ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'))}
 
 
-def desk_export_path():
-    return os.path.join(default_study(), '09_Study_Desk_Data', 'study_desk_export.json')
+def subject_key(word, allow_other=True):
+    """'Accountancy', 'acc', 'accounts' -> 'accounts'. Exits with a short message on a typo."""
+    w = ' '.join((word or '').lower().replace('_', ' ').split())
+    for key, words in SUBJECT_WORDS.items():
+        if w in words and (allow_other or key != 'other'):
+            return key
+    keys = [k for k in SUBJECT_WORDS if allow_other or k != 'other']
+    sys.exit(f'mdv: unknown subject {word!r}. Use one of: {", ".join(keys)}')
 
 
 def desk_name(key):
     return DESK_NAMES.get(key, (key or '(none)').replace('_', ' ').title())
 
 
-def desk_markdown():
-    """Build a Super-MD dashboard from the study-desk export in 09_Study_Desk_Data."""
-    path = desk_export_path()
-    if not os.path.exists(path):
-        tool = os.path.join(default_study(), '_tools', 'export_study_desk.py')
-        return ('# Study desk\n\n'
-                f'> [!WARNING] No study-desk export found at `{path}`.\n'
-                f'> Run `python3 {tool}` to pull your study-desk data from the Mac, then try again.\n')
+def desk_dir():
+    return os.path.join(default_study(), '09_Study_Desk_Data')
+
+
+def desk_export_path():
+    return os.path.join(desk_dir(), 'study_desk_export.json')
+
+
+def desk_out_path():
+    return os.path.join(desk_dir(), 'DASHBOARD.md')
+
+
+def plan_dir():
+    return os.path.join(default_study(), '00_Plan')
+
+
+def status_path():
+    return os.path.join(plan_dir(), '02_STATUS.md')
+
+
+def completion_path():
+    return os.path.join(plan_dir(), '07_COMPLETION_PLAN.md')
+
+
+def mistakes_path():
+    return os.path.join(plan_dir(), 'MISTAKES.md')
+
+
+def tick_log_path():
+    return os.path.join(plan_dir(), 'TICK_LOG.md')
+
+
+def timer_path():
+    return os.path.join(desk_dir(), 'mdv_timer.json')
+
+
+def export_tool():
+    return os.path.join(default_study(), '_tools', 'export_study_desk.py')
+
+
+def now():
+    """Local time. MDV_NOW=2026-12-25T10:00 pretends another moment (tests)."""
+    t = os.environ.get('MDV_NOW')
+    if t:
+        return datetime.datetime.fromisoformat(t)
+    d = os.environ.get('MDV_TODAY')
+    n = datetime.datetime.now()
+    if d:  # keep the tests' pretend day consistent with the clock
+        return datetime.datetime.combine(datetime.date.fromisoformat(d), n.time())
+    return n
+
+
+def hm(minutes):
+    m = int(round(minutes))
+    return f'{m // 60} h {m % 60:02d} min' if m >= 60 else f'{m} min'
+
+
+# ---------------------------------------------------------------- study desk: markdown files
+
+def md_tables(text):
+    """Every pipe table in a markdown text: [(heading above it, header cells, rows of cells)]."""
+    out, heading, lines, i = [], '', text.split('\n'), 0
+    while i < len(lines):
+        ln = lines[i]
+        m = HEAD.match(ln)
+        if m:
+            heading = plain(m.group(2)).strip()
+        if ln.lstrip().startswith('|') and i + 1 < len(lines) and TABLE_SEP.match(lines[i + 1]):
+            head = cells(ln)
+            rows, j = [], i + 2
+            while j < len(lines) and lines[j].lstrip().startswith('|'):
+                rows.append(cells(lines[j]))
+                j += 1
+            out.append((heading, head, rows))
+            i = j
+            continue
+        i += 1
+    return out
+
+
+def day_month(text, ref=None):
+    """'**4 Jan**', 'Sat 9 Jan', '23 Feb 2027' -> date. Without a year, the year that puts
+    the date nearest to today is used (the plan spans December into April)."""
+    m = re.search(r'(\d{1,2})\s+([A-Za-z]{3})[a-z]*\.?(?:\s+(\d{4}))?', text or '')
+    if not m or m.group(2).lower() not in MONTHS:
+        return None
+    d, mon = int(m.group(1)), MONTHS[m.group(2).lower()]
+    ref = ref or today()
     try:
-        with open(path, encoding='utf-8') as f:
+        if m.group(3):
+            return datetime.date(int(m.group(3)), mon, d)
+        options = [datetime.date(y, mon, d) for y in (ref.year - 1, ref.year, ref.year + 1)]
+    except ValueError:
+        return None
+    return min(options, key=lambda x: abs((x - ref).days))
+
+
+def subject_in(text):
+    """Which subject a free-text cell or heading talks about, or None."""
+    t = (text or '').lower()
+    for key, pats in (('accounts', ('accountancy', 'accounts')), ('maths', ('applied math', 'maths')),
+                      ('bst', ('business studies', 'business')), ('eco', ('economics',)),
+                      ('english', ('english',))):
+        if any(p in t for p in pats):
+            return key
+    return None
+
+
+def read_status():
+    """02_STATUS.md -> {subject: [{'line': n, 'done': bool, 'text': str}]}, in file order."""
+    groups = {}
+    try:
+        text = read_text(status_path())
+    except OSError:
+        return groups
+    sec, fence = None, None
+    for k, ln in enumerate(text.split('\n'), 1):
+        fence = fence_step(ln, fence)
+        if fence:
+            continue
+        if ln.startswith('## '):
+            sec = subject_in(ln)
+            continue
+        m = CHECK.match(ln)
+        if m and sec:
+            groups.setdefault(sec, []).append({'line': k, 'done': m.group(2).lower() == 'x',
+                                               'text': plain(m.group(3)).strip()})
+    return groups
+
+
+def read_completion():
+    """07_COMPLETION_PLAN.md -> finish dates, the study windows and the paper dates."""
+    res = {'finish': {}, 'safe': {}, 'windows': [], 'papers': []}
+    try:
+        text = read_text(completion_path())
+    except OSError:
+        return res
+    for heading, head, rows in md_tables(text):
+        low = [h.lower() for h in head]
+        if 'finish by' in low:
+            fi = low.index('finish by')
+            si = next((i for i, h in enumerate(low) if 'safe' in h), None)
+            for r in rows:
+                key = subject_in(r[0]) if r else None
+                if key and fi < len(r):
+                    res['finish'][key] = day_month(r[fi])
+                    if si is not None and si < len(r):
+                        res['safe'][key] = day_month(r[si])
+        elif low[:2] == ['dates', 'main work']:
+            for r in rows:
+                r = r + [''] * 3
+                first = r[0]
+                if first.lower().startswith('from'):
+                    start, end = day_month(first), None
+                else:
+                    parts = re.split(r'\bto\b', first)
+                    end = day_month(parts[-1])
+                    num = re.search(r'\d{1,2}', parts[0])
+                    if re.search(r'[A-Za-z]{3}', parts[0]):
+                        start = day_month(parts[0], ref=end)
+                    elif num and end:  # '5 to 12 Jan'
+                        start = end.replace(day=int(num.group()))
+                    else:
+                        start = None
+                res['windows'].append({'start': start, 'end': end, 'main': r[1], 'also': r[2],
+                                       'subject': subject_in(r[1])})
+        elif low[:3] == ['date', 'subject', 'paper']:
+            for r in rows:
+                r = r + [''] * 3
+                res['papers'].append({'date': day_month(r[0]), 'subject': subject_in(r[1]),
+                                      'label': r[0], 'paper': r[2]})
+    return res
+
+
+def relink(text, base):
+    """Make relative [text](target) links absolute, so they open from any folder."""
+    def fix(m):
+        target = m.group(2) or m.group(3)
+        if re.match(r'^([a-z]+:|#|/)', target):
+            return m.group(0)
+        full = os.path.normpath(os.path.join(base, urllib.parse.unquote(target)))
+        return f'[{m.group(1)}](<{full}{"/" if target.endswith("/") else ""}>)'
+    return LINK.sub(fix, text)
+
+
+def current_window(windows, d=None):
+    d = d or today()
+    for w in windows:
+        if w['start'] and w['start'] <= d and (w['end'] is None or d <= w['end']):
+            return w
+    return None
+
+
+# ---------------------------------------------------------------- study desk: timer and sessions
+
+def load_timer(strict=False):
+    try:
+        with open(timer_path(), encoding='utf-8') as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError('not a JSON object')
+    except FileNotFoundError:
+        data = {}
     except (OSError, ValueError) as e:
-        return f'# Study desk\n\n> [!CAUTION] The export could not be read: {e}\n'
-    tabs = data.get('tables', {})
+        if strict:
+            sys.exit(f'mdv: cannot read your timer file {timer_path()} ({e}).\n'
+                     'Nothing was changed. Repair that file, or move it away to start fresh.')
+        data = {}
+    data.setdefault('running', None)
+    data.setdefault('sessions', [])
+    return data
+
+
+def save_timer(data):
+    os.makedirs(desk_dir(), exist_ok=True)
+    write_atomic(timer_path(), json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def session_minutes(s):
+    return float(s.get('minutes') or 0)
+
+
+def close_running(data, at=None):
+    """Stop the running block (if any) and log it. Returns the logged session or None."""
+    run = data.get('running')
+    data['running'] = None
+    if not run or run.get('kind') == 'break':
+        return None
+    at = at or now()
+    start = datetime.datetime.fromisoformat(run['start'])
+    mins = max(0.0, (at - start).total_seconds() / 60.0)
+    if mins < 0.5:
+        return None  # a mis-press, not study
+    s = {'id': max([x.get('id', 0) for x in data['sessions']] + [0]) + 1,
+         'day': start.date().isoformat(), 'subject': run['subject'], 'topic': run.get('topic', ''),
+         'start': run['start'], 'end': at.isoformat(timespec='seconds'),
+         'minutes': round(mins, 1), 'kind': run.get('kind', 'timer')}
+    data['sessions'].append(s)
+    return s
+
+
+def refresh_desk_quietly():
+    """Rebuild DASHBOARD.md after a change, so an open desk view follows along."""
+    try:
+        write_desk()
+    except Exception:
+        pass
+
+
+def timer_start(subject, topic='', kind='timer'):
+    data = load_timer(strict=True)
+    ended = close_running(data)
+    data['running'] = {'subject': subject, 'topic': topic, 'kind': kind,
+                       'start': now().isoformat(timespec='seconds')}
+    save_timer(data)
+    refresh_desk_quietly()
+    if ended:
+        print(f'Stopped {desk_name(ended["subject"])}: {hm(ended["minutes"])} logged.')
+    print(f'Timer started: {desk_name(subject)}{(" - " + topic) if topic else ""} at {now():%H:%M}. '
+          'Stop it with: mdv --stop')
+
+
+def timer_stop():
+    data = load_timer(strict=True)
+    if not data.get('running'):
+        print('No timer is running.')
+        return None
+    was_break = data['running'].get('kind') == 'break'
+    s = close_running(data)
+    save_timer(data)
+    refresh_desk_quietly()
+    if was_break:
+        print('Break ended.')
+    elif s:
+        print(f'Stopped {desk_name(s["subject"])}: {hm(s["minutes"])} logged ({s["start"][11:16]} to {s["end"][11:16]}).')
+    else:
+        print('Stopped. Less than a minute, so nothing was logged.')
+    return s
+
+
+def timer_log(subject, minutes, topic=''):
+    """A block that was not timed (a class, study away from the PC)."""
+    if not 0 < minutes <= 1440:
+        sys.exit('mdv: minutes must be between 1 and 1440')
+    data = load_timer(strict=True)
+    at = now()
+    s = {'id': max([x.get('id', 0) for x in data['sessions']] + [0]) + 1,
+         'day': at.date().isoformat(), 'subject': subject, 'topic': topic,
+         'start': '', 'end': at.isoformat(timespec='seconds'), 'minutes': float(minutes), 'kind': 'manual'}
+    data['sessions'].append(s)
+    save_timer(data)
+    refresh_desk_quietly()
+    print(f'Logged {hm(minutes)} of {desk_name(subject)}{(" - " + topic) if topic else ""} for {s["day"]}.')
+
+
+def running_line(run, at=None):
+    at = at or now()
+    start = datetime.datetime.fromisoformat(run['start'])
+    if run.get('kind') == 'break':
+        end = run.get('until', '')
+        return f'On a break since {start:%H:%M}' + (f', until {end[11:16]}' if end else '') + '.'
+    mins = (at - start).total_seconds() / 60.0
+    topic = f' - {run["topic"]}' if run.get('topic') else ''
+    how = 'pomodoro block' if run.get('kind') == 'pomo' else 'timer'
+    return f'{desk_name(run["subject"])}{topic}: {how} running since {start:%H:%M} ({hm(mins)} so far).'
+
+
+def timer_status():
+    data = load_timer()
+    run = data.get('running')
+    print(running_line(run) if run else 'No timer running. Start one with: mdv --start SUBJECT [topic]')
+    day = today().isoformat()
+    per = {}
+    for s in data['sessions']:
+        if s.get('day') == day:
+            per[s['subject']] = per.get(s['subject'], 0) + session_minutes(s)
+    if per:
+        print('Today on this PC: ' + ', '.join(f'{desk_name(k)} {hm(v)}' for k, v in per.items())
+              + f' (total {hm(sum(per.values()))}).')
+    else:
+        print('Nothing timed on this PC today yet.')
+
+
+def countdown(label, minutes, tty):
+    """Wait `minutes`, showing the time left. Returns False if stopped with Ctrl-C."""
+    end = time.time() + minutes * 60
+    last = None
+    try:
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                break
+            shown = f'{int(left) // 60:02d}:{int(left) % 60:02d}'
+            if tty:
+                sys.stdout.write(f'\r  {label}  {shown} left   ')
+                sys.stdout.flush()
+            elif last is None or int(left) // 60 != last:
+                print(f'  {label}  {shown} left', flush=True)
+                last = int(left) // 60
+            time.sleep(min(1.0, max(0.05, left)))
+    except KeyboardInterrupt:
+        if tty:
+            sys.stdout.write('\n')
+        return False
+    if tty:
+        sys.stdout.write('\r' + ' ' * 50 + '\r')
+    return True
+
+
+def run_pomo(subject, topic, work, brk, rounds):
+    """Pomodoro blocks: study `work` minutes (logged), break `brk` minutes, repeat."""
+    tty = sys.stdout.isatty()
+    print(f'Pomodoro: {desk_name(subject)}{(" - " + topic) if topic else ""}, '
+          f'{rounds} blocks of {work:g} min with {brk:g} min breaks. Ctrl-C stops and logs the time so far.')
+    done_min = 0.0
+    for r in range(1, rounds + 1):
+        data = load_timer(strict=True)
+        ended = close_running(data)
+        if ended:
+            print(f'Stopped the earlier {desk_name(ended["subject"])} timer: {hm(ended["minutes"])} logged.')
+        data['running'] = {'subject': subject, 'topic': topic, 'kind': 'pomo',
+                           'start': now().isoformat(timespec='seconds')}
+        save_timer(data)
+        refresh_desk_quietly()
+        finished = countdown(f'Block {r}/{rounds}  {desk_name(subject)}', work, tty)
+        data = load_timer(strict=True)
+        s = close_running(data)
+        if s:
+            done_min += s['minutes']
+        if not finished or r == rounds:
+            save_timer(data)
+            refresh_desk_quietly()
+            if not finished:
+                print(f'Stopped. {hm(s["minutes"]) if s else "Less than a minute"} logged for this block.')
+            break
+        data['running'] = {'subject': subject, 'kind': 'break', 'start': now().isoformat(timespec='seconds'),
+                           'until': (now() + datetime.timedelta(minutes=brk)).isoformat(timespec='seconds')}
+        save_timer(data)
+        refresh_desk_quietly()
+        print(f'\aBlock {r} done ({hm(s["minutes"]) if s else "0 min"} logged). Break for {brk:g} min: stand up, water, no phone.')
+        rested = countdown('Break', brk, tty)
+        data = load_timer(strict=True)
+        close_running(data)
+        save_timer(data)
+        refresh_desk_quietly()
+        if not rested:
+            print('Stopped during the break.')
+            break
+        try:
+            if tty and input('\aBreak over. Enter starts the next block, q stops: ').strip().lower() == 'q':
+                break
+        except (EOFError, KeyboardInterrupt):
+            break
+    print(f'Pomodoro finished: {hm(done_min)} of {desk_name(subject)} logged.')
+
+
+# ---------------------------------------------------------------- study desk: mistakes and ticks
+
+MISTAKE_LINE = re.compile(r'^- \[( |x)\] (\d{4}-\d{2}-\d{2}) \| ([^|]+) \| ([^|]*) \| (\w+) \| (.*?) \| redo (\d{4}-\d{2}-\d{2})\s*$')
+
+
+def read_mistakes():
+    out = []
+    try:
+        text = read_text(mistakes_path())
+    except OSError:
+        return out
+    for k, ln in enumerate(text.split('\n'), 1):
+        m = MISTAKE_LINE.match(ln)
+        if m:
+            out.append({'line': k, 'fixed': m.group(1) == 'x', 'date': m.group(2),
+                        'subject': m.group(3).strip(), 'chapter': m.group(4).strip(),
+                        'type': m.group(5), 'text': m.group(6).strip(), 'redo': m.group(7)})
+    return out
+
+
+def add_mistake(subject, mtype, text, chapter=''):
+    if mtype not in MISTAKE_TYPES:
+        sys.exit(f'mdv: mistake type must be one of: {", ".join(MISTAKE_TYPES)}')
+    text = ' '.join(text.split()).replace('|', '/')
+    if not text:
+        sys.exit('mdv: say what the mistake was')
+    path = mistakes_path()
+    if os.path.exists(path):
+        body = read_text(path)
+    else:
+        body = ('# Mistake log\n\n'
+                'One line per mistake: date | subject | chapter | type | what went wrong | redo date.\n'
+                'Types: concept, careless, time, reading. Redo the question on its redo date, '
+                'then tick the line (Space x in mdv).\n\n')
+    d = today()
+    line = (f'- [ ] {d.isoformat()} | {desk_name(subject)} | {chapter.replace("|", "/")} | {mtype} | '
+            f'{text} | redo {(d + datetime.timedelta(days=3)).isoformat()}')
+    if not body.endswith('\n'):
+        body += '\n'
+    write_atomic(path, body + line + '\n')
+    refresh_desk_quietly()
+    print(f'Added to {path}:\n{line}')
+
+
+def tick_chapter(subject, what, said, done=True):
+    """Tick (or untick) one chapter group in 02_STATUS.md. `what` is a 1-based number within
+    the subject or a piece of its text that matches exactly one line. `said` is Sparsh's own
+    words, kept in TICK_LOG.md."""
+    if not said or not said.strip():
+        sys.exit('mdv: --said is required: quote what Sparsh said, for example --said "I finished Goodwill"')
+    groups = read_status().get(subject, [])
+    if not groups:
+        sys.exit(f'mdv: no {desk_name(subject)} section with chapter groups in {status_path()}')
+    if what.strip().isdigit():
+        n = int(what)
+        if not 1 <= n <= len(groups):
+            sys.exit(f'mdv: {desk_name(subject)} has groups 1 to {len(groups)}')
+        hits = [groups[n - 1]]
+    else:
+        hits = [g for g in groups if what.lower() in g['text'].lower()]
+    if not hits:
+        sys.exit(f'mdv: no {desk_name(subject)} group matches {what!r}. Groups:\n'
+                 + '\n'.join(f'  {i}. {g["text"][:80]}' for i, g in enumerate(groups, 1)))
+    if len(hits) > 1:
+        sys.exit(f'mdv: {what!r} matches {len(hits)} groups; be more exact or use the number:\n'
+                 + '\n'.join(f'  {groups.index(g) + 1}. {g["text"][:80]}' for g in hits))
+    g = hits[0]
+    if g['done'] == done:
+        print(f'Already {"ticked" if done else "unticked"}: {g["text"]}')
+        return
+    path = status_path()
+    with open(path, encoding='utf-8', newline='') as f:
+        lines = f.read().split('\n')
+    before = lines[g['line'] - 1]
+    m = CHECK.match(before)
+    lines[g['line'] - 1] = before[:m.start(2)] + ('x' if done else ' ') + before[m.start(2) + 1:]
+    write_atomic(path, '\n'.join(lines))
+    log = tick_log_path()
+    head = '' if os.path.exists(log) else ('# Tick log\n\nEvery chapter tick made from mdv, with what Sparsh said.\n\n')
+    with open(log, 'a', encoding='utf-8') as f:
+        f.write(head + f'- {now():%Y-%m-%d %H:%M} {"ticked" if done else "unticked"} '
+                f'{desk_name(subject)}: {g["text"][:100]}. Sparsh said: "{" ".join(said.split())}"\n')
+    refresh_desk_quietly()
+    print(f'{path} line {g["line"]}\n  before: {before}\n  after:  {lines[g["line"] - 1]}')
+
+
+# ---------------------------------------------------------------- study desk: the dashboard
+
+def desk_data():
+    """Everything the dashboard needs, in one dict (also used by the agent's context)."""
+    path = desk_export_path()
+    data, error = None, None
+    if os.path.exists(path):
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            error = str(e)
+    return {'path': path, 'export': data, 'error': error,
+            'mtime': os.path.getmtime(path) if os.path.exists(path) else None,
+            'status': read_status(), 'plan': read_completion(), 'timer': load_timer(),
+            'mistakes': read_mistakes()}
+
+
+def export_minutes(tabs):
+    """study-desk minutes as {(day, subject): minutes}."""
+    out = {}
+    for r in tabs.get('sessions', {}).get('rows', []):
+        if r.get('start_ms') is not None and r.get('end_ms') is not None:
+            k = (r.get('day_date') or '', r.get('subject') or 'other')
+            out[k] = out.get(k, 0) + (r['end_ms'] - r['start_ms']) / 60000.0
+    for r in tabs.get('manual_entries', {}).get('rows', []):
+        k = (r.get('day_date') or '', r.get('subject') or 'other')
+        out[k] = out.get(k, 0) + float(r.get('minutes') or 0)
+    return out
+
+
+def desk_markdown():
+    """Build the study desk page (Super-MD) from the export, the plan files and the local timer."""
+    D = desk_data()
+    data, tabs = D['export'], (D['export'] or {}).get('tables', {})
     t = today()
-    L = ['# Study desk', '']
-    L.append('*Your study-desk numbers, regenerated by `mdv --desk`. The source is the export in `09_Study_Desk_Data`.*')
+    tstr = t.isoformat()
+    at = now()
+    L = ['# Study desk', '',
+         f'*{t:%A %d %B %Y}. Rebuilt by `mdv --desk` from study-desk, the plan files in `00_Plan` and the timer on this PC.*', '']
+
+    # ---- is the study-desk export fresh?
+    last_day = max((r.get('day_date') or '' for r in tabs.get('sessions', {}).get('rows', [])), default='')
+    if data is None:
+        why = f'could not be read ({D["error"]})' if D['error'] else 'was not found'
+        L += [f'> [!WARNING] The study-desk export {why}: `{D["path"]}`',
+              f'> Time and plan items from the website are missing below. Refresh it with `python3 {export_tool()}`, then run `mdv --desk` again.', '']
+    else:
+        made = datetime.datetime.fromtimestamp(D['mtime'])
+        age = (at - made).total_seconds() / 86400
+        if age >= 1:
+            L += [f'> [!WARNING] The study-desk export is {int(age)} day{"s" if int(age) != 1 else ""} old (made {made:%d %b %H:%M}).',
+                  f'> Website numbers below may be out of date. Refresh: `python3 {export_tool()}`, then `mdv --desk`.', '']
+        if last_day:
+            gap = (t - datetime.date.fromisoformat(last_day)).days
+            if gap >= 2:
+                L += [f'> [!NOTE] The last session timed in study-desk was on {last_day} ({gap} days ago).',
+                      '> If you studied since then, time it here with `mdv --start SUBJECT`, or tell the agent (`mdv --agent`) and it will log it.', '']
+
+    # ---- right now
+    run = D['timer'].get('running')
+    local_today = {}
+    for s in D['timer']['sessions']:
+        if s.get('day') == tstr:
+            local_today[s['subject']] = local_today.get(s['subject'], 0) + session_minutes(s)
+    web = export_minutes(tabs)
+    web_today = {k[1]: v for k, v in web.items() if k[0] == tstr}
+    L += ['## Right now', '']
+    L.append(f'- **{running_line(run, at)}**' if run else '- No timer running. Start one: `mdv --start maths Ch 5` or a pomodoro: `mdv --pomo accounts`.')
+    tot = sum(local_today.values()) + sum(web_today.values())
+    if tot:
+        parts = {}
+        for k, v in list(local_today.items()) + list(web_today.items()):
+            parts[k] = parts.get(k, 0) + v
+        L.append(f'- Studied today: **{hm(tot)}** (' + ', '.join(f'{desk_name(k)} {hm(v)}' for k, v in parts.items()) + ').')
+    else:
+        L.append('- Studied today: nothing timed yet.')
     L.append('')
 
-    plans = tabs.get('plan_items', {}).get('rows', [])
-    if plans:
-        done = sum(1 for p in plans if p.get('done'))
-        L += ['## Your plan', '', f'%%progress: {round(done / len(plans) * 100)}%%', '',
-              f'{done} of {len(plans)} plan items done.', '']
+    # ---- today
+    plan = D['plan']
+    status = D['status']
+    win = current_window(plan['windows'], t)
+    L += ['## Today', '']
+    if win:
+        L.append(f'- **Main work:** {win["main"]}' + (f'. Also: {win["also"]}' if win['also'] else '') + '.')
+        focus = win['subject']
+        nxt = next((g for g in status.get(focus, []) if not g['done']), None) if focus else None
+        if nxt:
+            n = status[focus].index(nxt) + 1
+            L.append(f'- **Next group:** {desk_name(focus)} group {n}: {nxt["text"]}. '
+                     f'When it is really done, say so to the agent or run `mdv --tick-chapter {focus} {n} --said "..."`.')
+    else:
+        L.append('- No study window in 07_COMPLETION_PLAN.md covers today.')
+    todays = [p for p in tabs.get('plan_items', {}).get('rows', []) if p.get('plan_date') == tstr]
+    if todays:
+        L.append(f'- **study-desk plan for today:** {sum(1 for p in todays if p.get("done"))} of {len(todays)} done.')
+        for p in sorted(todays, key=lambda x: x.get('position') or 0):
+            text = ' '.join((p.get('text') or '').split())
+            L.append(f'  - {"(done) " if p.get("done") else ""}{desk_name(p.get("subject"))}: {text[:100]}')
+    elif data is not None:
+        dates = sorted({p.get('plan_date') for p in tabs.get('plan_items', {}).get('rows', []) if p.get('plan_date')})
+        L.append('- No study-desk plan for today in the export' + (f' (latest is for {dates[-1]})' if dates else '') + '. The main work above is your plan.')
+    # drills
+    cards = find_cards([default_study()])
+    db = load_srs()
+    due_cards = sum(1 for c in cards if c['id'] in db and db[c['id']]['due'] <= tstr)
+    new_cards = sum(1 for c in cards if c['id'] not in db)
+    weak_cards = sum(1 for c in cards if c['id'] in db and db[c['id']]['box'] <= 2)
+    due_mis = [m for m in D['mistakes'] if not m['fixed'] and m['redo'] <= tstr]
+    L += ['', '**Drills**', '',
+          f'- Flashcards: {due_cards} due, {new_cards} never asked, {weak_cards} weak. Run `mdv --quiz` (15 minutes at night).']
+    if due_mis:
+        L.append(f'- Redo {len(due_mis)} logged mistake{"s" if len(due_mis) != 1 else ""} (list below).')
+    soon = [p for p in plan['papers'] if p['date'] and 0 <= (p['date'] - t).days <= 14]
+    for p in soon:
+        L.append(f'- Paper on {p["label"]} ({(p["date"] - t).days} days): {desk_name(p["subject"])}, '
+                 + relink(p['paper'], plan_dir()))
+    L.append('')
 
-    exams = (data.get('schedule') or {}).get('exams', [])
+    # ---- progress per subject
+    L += ['## Progress per subject', '',
+          '| Subject | Groups ticked | Progress | Finish by | Days to finish | Hours timed |', '|---|---|---|---|---|---|']
+    hours = {}
+    for (day, subj), v in web.items():
+        hours[subj] = hours.get(subj, 0) + v
+    for s in D['timer']['sessions']:
+        hours[s['subject']] = hours.get(s['subject'], 0) + session_minutes(s)
+    all_done = all_total = 0
+    for key in SUBJECT_ORDER:
+        g = status.get(key, [])
+        done = sum(1 for x in g if x['done'])
+        all_done += done
+        all_total += len(g)
+        pct = round(100 * done / len(g)) if g else 0
+        fin = plan['finish'].get(key)
+        days = (fin - t).days if fin else None
+        L.append(f'| {desk_name(key)} | {done} of {len(g)} | {progress_bar(pct)} | '
+                 f'{fin.strftime("%d %b") if fin else "-"} | {"" if days is None else (str(days) if days >= 0 else f"{-days} late")} | '
+                 f'{hours.get(key, 0) / 60:.1f} |')
+    L += ['', f'{all_done} of {all_total} chapter groups ticked in 02_STATUS.md.', '']
+
+    # ---- exam countdown
+    exams = (data or {}).get('schedule', {}).get('exams', []) if data else []
     if exams:
         L += ['## Exam countdown', '', '| Subject | Date | Countdown |', '|---|---|---|']
         for e in sorted(exams, key=lambda x: x.get('date') or ''):
@@ -772,36 +1419,41 @@ def desk_markdown():
             L.append(f'| {desk_name(e.get("subject"))} | {e.get("date", "")} | {left} |')
         L.append('')
 
-    mins = {}
-
-    def bucket(k):
-        return mins.setdefault(k, {'min': 0.0, 'sessions': 0, 'days': set()})
-
-    for r in tabs.get('sessions', {}).get('rows', []):
-        b = bucket(r.get('subject') or '(none)')
-        b['sessions'] += 1
-        if r.get('start_ms') is not None and r.get('end_ms') is not None:
-            b['min'] += (r['end_ms'] - r['start_ms']) / 60000.0
-        if r.get('day_date'):
-            b['days'].add(r['day_date'])
-    for r in tabs.get('manual_entries', {}).get('rows', []):
-        bucket(r.get('subject') or '(none)')['min'] += float(r.get('minutes') or 0)
-    if mins:
-        total = sum(b['min'] for b in mins.values())
-        L += ['## Time by subject', '', f'{total / 60:.1f} hours timed in total.', '',
-              '| Subject | Hours | Sessions | Days |', '|---|---|---|---|']
-        for k in sorted(mins, key=lambda k: -mins[k]['min']):
-            b = mins[k]
-            L.append(f'| {desk_name(k)} | {b["min"] / 60:.1f} | {b["sessions"]} | {len(b["days"])} |')
+    # ---- time: by subject and the last 7 days
+    local = {}
+    for s in D['timer']['sessions']:
+        k = (s.get('day', ''), s['subject'])
+        local[k] = local.get(k, 0) + session_minutes(s)
+    subjects = sorted({k[1] for k in list(web) + list(local)},
+                      key=lambda s: -(sum(v for k, v in web.items() if k[1] == s) + sum(v for k, v in local.items() if k[1] == s)))
+    if subjects:
+        L += ['## Time by subject', '', 'study-desk is the website timer (from the export). This PC is `mdv --start`, `--pomo` and `--log`.', '',
+              '| Subject | study-desk hours | This PC hours | Total hours |', '|---|---|---|---|']
+        for s in subjects:
+            a = sum(v for k, v in web.items() if k[1] == s) / 60
+            b = sum(v for k, v in local.items() if k[1] == s) / 60
+            L.append(f'| {desk_name(s)} | {a:.1f} | {b:.1f} | {a + b:.1f} |')
+        L.append('')
+        L += ['## Last 7 days', '', '| Day | Minutes | Subjects |', '|---|---|---|']
+        for i in range(6, -1, -1):
+            d = (t - datetime.timedelta(days=i)).isoformat()
+            per = {}
+            for src in (web, local):
+                for (day, subj), v in src.items():
+                    if day == d:
+                        per[subj] = per.get(subj, 0) + v
+            L.append(f'| {d} | {round(sum(per.values()))} | ' + ', '.join(f'{desk_name(k)} {round(v)}' for k, v in per.items()) + ' |')
         L.append('')
 
-    undone = [p for p in plans if not p.get('done')]
+    # ---- older study-desk plan items still open
+    plans = tabs.get('plan_items', {}).get('rows', [])
+    undone = [p for p in plans if not p.get('done') and (p.get('plan_date') or '') < tstr]
     if undone:
-        L += ['## Next up', '']
+        L += ['## Open items from earlier study-desk plans', '']
         for p in sorted(undone, key=lambda x: (x.get('plan_date') or '', x.get('position') or 0))[:12]:
             chap = p.get('chapter') or ''
             text = ' '.join((p.get('text') or '').split())
-            L.append(f'- [ ] **{desk_name(p.get("subject"))}**{(" · " + chap) if chap else ""}: {text[:90]}')
+            L.append(f'- {p.get("plan_date", "")} **{desk_name(p.get("subject"))}**{(" - " + chap) if chap else ""}: {text[:90]}')
         L.append('')
 
     chap = tabs.get('chapter_done', {}).get('rows', [])
@@ -811,44 +1463,95 @@ def desk_markdown():
             L.append(f'| {desk_name(r.get("subject"))} | {r.get("idx", "")} | {r.get("done_local", "")} |')
         L.append('')
 
-    cards = find_cards([default_study()])
-    db = load_srs()
-    tstr = t.isoformat()
-    due = sum(1 for c in cards if c['id'] in db and db[c['id']]['due'] <= tstr)
-    new = sum(1 for c in cards if c['id'] not in db)
-    weak = sum(1 for c in cards if c['id'] in db and db[c['id']]['box'] <= 2)
-    L += ['## Flashcards', '',
-          f'{len(cards)} cards in your notes: **{due} due today**, {new} new, {weak} weak. Drill them with `mdv --quiz`.', '']
-
-    mis = tabs.get('mistakes', {}).get('rows', [])
+    # ---- mistakes and mocks
+    open_mis = [m for m in D['mistakes'] if not m['fixed']]
+    web_mis = tabs.get('mistakes', {}).get('rows', [])
     mocks = tabs.get('mock_score', {}).get('rows', [])
-    if mis or mocks:
-        L += ['## Mistakes and mocks', '']
-        for r in mis[:10]:
-            text = ' '.join((r.get('text') or '').split())
-            L.append(f'- [ ] {desk_name(r.get("subject"))} · {r.get("chapter", "")}: {text[:80]} ({r.get("status", "")})')
-        for r in mocks[:10]:
-            L.append(f'- {r.get("date", "")} {desk_name(r.get("subject"))} · {r.get("title", "")}: {r.get("marks")}/{r.get("max_marks")}')
+    L += ['## Mistakes and mocks', '']
+    if open_mis:
+        L.append(f'{len(open_mis)} open in [MISTAKES.md](<{mistakes_path()}>), {len(due_mis)} due for a redo today.')
         L.append('')
+        for m in open_mis[:12]:
+            flag = '**redo now**' if m['redo'] <= tstr else f'redo {m["redo"]}'
+            L.append(f'- {m["subject"]}{(" - " + m["chapter"]) if m["chapter"] else ""} ({m["type"]}): {m["text"][:90]} - {flag}')
+    else:
+        L.append('No open mistakes on this PC. Log one with `mdv --mistake SUBJECT TYPE "what went wrong"` '
+                 '(types: concept, careless, time, reading), or tell the agent.')
+    for r in web_mis[:10]:
+        text = ' '.join((r.get('text') or '').split())
+        L.append(f'- study-desk: {desk_name(r.get("subject"))} - {r.get("chapter", "")}: {text[:80]} ({r.get("status", "")})')
+    for r in mocks[:10]:
+        L.append(f'- Mock {r.get("date", "")} {desk_name(r.get("subject"))} - {r.get("title", "")}: {r.get("marks")}/{r.get("max_marks")}')
+    L.append('')
 
-    L += ['---', '', f'*Numbers come from `{path}`. Run the export tool again to refresh them.*']
+    L += ['## Commands', '',
+          '| Do this | Command |', '|---|---|',
+          '| Start timing a subject | `mdv --start maths Ch 5` |',
+          '| Stop and log it | `mdv --stop` |',
+          '| Pomodoro blocks with breaks | `mdv --pomo accounts --work 50 --break 10 --rounds 3` |',
+          '| Log time you did not time | `mdv --log eco 40 Money and banking` |',
+          '| What is running, time today | `mdv --timer` |',
+          '| Log a mistake | `mdv --mistake accounts concept "goodwill: used average not super profit"` |',
+          '| Talk to the study agent | `mdv --agent` (or Space s in this page) |',
+          f'| Refresh study-desk numbers | `python3 {export_tool()}` |', '',
+          '---', '', f'*Website numbers come from `{D["path"]}`. Time on this PC is in `{timer_path()}`.*']
     return '\n'.join(L) + '\n'
+
+
+def write_desk():
+    """Write DASHBOARD.md, only when its text changed (so the viewer does not flicker)."""
+    md = desk_markdown()
+    out = desk_out_path()
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        if read_text(out) == md:
+            return out
+    except OSError:
+        pass
+    write_atomic(out, md)
+    return out
+
+
+def desk_inputs():
+    paths = [desk_export_path(), status_path(), completion_path(), mistakes_path(), timer_path(), srs_path()]
+    sig = []
+    for p in paths:
+        try:
+            sig.append(os.stat(p).st_mtime_ns)
+        except OSError:
+            sig.append(None)
+    return sig
+
+
+def watch_desk(view):
+    """While the desk is open: rebuild DASHBOARD.md when its inputs change, and once a minute
+    while a timer runs (so the minutes count up). The page watcher then re-renders it."""
+    last, minute = None, None
+    while os.path.exists(view):
+        sig = desk_inputs()
+        running = bool(load_timer().get('running'))
+        m = int(time.time() // 60) if running else None
+        if sig != last or m != minute:
+            last, minute = sig, m
+            try:
+                write_desk()
+            except Exception:
+                pass
+        time.sleep(1.0)
 
 
 def run_desk(plain):
     """Regenerate the study-desk dashboard, then open it in the viewer or print it."""
-    md = desk_markdown()
-    out = os.path.join(default_study(), '09_Study_Desk_Data', 'DASHBOARD.md')
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    write_atomic(out, md)
+    out = write_desk()
     if plain:
         sys.stdout.write(render_file(out))
         return
-    open_viewer(out)
+    open_viewer(out, desk=True)
 
 
-def open_viewer(src):
-    """Open src (a file or folder) in the neovim viewer, live-updating."""
+def open_viewer(src, desk=False):
+    """Open src (a file or folder) in the neovim viewer, live-updating. With desk=True a
+    second watcher keeps rebuilding the dashboard from its data while it is open."""
     nvim = shutil.which('nvim') or shutil.which('vim')
     if not nvim:
         sys.exit("mdv: neovim not found (install nvim)")
@@ -858,6 +1561,9 @@ def open_viewer(src):
     view = os.path.join(d, (name[:-3] if name.endswith('.md') else name) + '.view')
     write_render(src, view)
     start_watcher(src, view)
+    if desk:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), '--watch-desk', view],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     cfg = os.path.join(HERE, 'nvim', 'init.lua')
     if not os.path.exists(cfg):
@@ -899,8 +1605,52 @@ def main():
     if '--due' in flags:
         return show_due(pos or [default_study()])
 
+    if '--watch-desk' in flags:
+        return watch_desk(os.path.abspath(pos[0]))
+
     if '--desk' in flags:
         return run_desk('--print' in flags or not sys.stdout.isatty())
+
+    # ---- study desk: timer, pomodoro, manual log, mistakes, chapter ticks
+    if '--start' in flags:
+        if not pos:
+            sys.exit('usage: mdv --start SUBJECT [topic words]')
+        return timer_start(subject_key(pos[0]), ' '.join(pos[1:]))
+
+    if '--stop' in flags:
+        timer_stop()
+        return
+
+    if '--timer' in flags:
+        return timer_status()
+
+    if '--pomo' in flags:
+        if not pos:
+            sys.exit('usage: mdv --pomo SUBJECT [topic words] [--work 50] [--break 10] [--rounds 4]')
+        work, brk = minutes_arg(vals.get('work', '50'), '--work'), minutes_arg(vals.get('break', '10'), '--break')
+        return run_pomo(subject_key(pos[0]), ' '.join(pos[1:]), work, brk,
+                        max(1, number(vals.get('rounds', '4'), '--rounds')))
+
+    if '--log' in flags:
+        if len(pos) < 2:
+            sys.exit('usage: mdv --log SUBJECT MINUTES [topic words]')
+        return timer_log(subject_key(pos[0]), minutes_arg(pos[1], 'minutes'), ' '.join(pos[2:]))
+
+    if '--mistake' in flags:
+        if len(pos) < 3:
+            sys.exit('usage: mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]\n'
+                     f'       TYPE is one of: {", ".join(MISTAKE_TYPES)}')
+        return add_mistake(subject_key(pos[0], allow_other=False), pos[1].lower(), ' '.join(pos[2:]),
+                           vals.get('chapter', ''))
+
+    if '--tick-chapter' in flags or '--untick-chapter' in flags:
+        if len(pos) < 2:
+            sys.exit('usage: mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"')
+        return tick_chapter(subject_key(pos[0], allow_other=False), ' '.join(pos[1:]),
+                            vals.get('said', ''), done='--tick-chapter' in flags)
+
+    if '--agent' in flags:
+        return run_agent(' '.join(pos), print_mode='--print' in flags, dry='--dry-run' in flags)
 
     if len(pos) < 1:
         sys.exit(USAGE)

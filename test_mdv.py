@@ -120,5 +120,194 @@ class Mdv(unittest.TestCase):
             p.wait()
 
 
+STATUS = """# Status
+
+## Pre-board marks
+
+| Subject | Marks |
+|---|---|
+| Accountancy | ? |
+
+## Applied Maths (80)
+
+- [ ] Calculus (15)
+- [ ] Financial Mathematics (15)
+
+## Accountancy (80) · book: TS Grewal
+
+- [x] Partnership fundamentals
+- [ ] Goodwill
+- [ ] Admission
+- [ ] Retirement & Death
+"""
+
+PLAN = """# Completion plan
+
+## The dates
+
+| Subject | Groups left | Hours | Finish by | Latest safe date | Exam |
+|---|---|---|---|---|---|
+| 1. Accountancy | 3 | about 9 | **4 Jan** | 9 Feb | 23 Feb |
+| 2. Applied Maths | 2 | about 6 | **12 Jan** | 23 Feb | 9 Mar |
+
+## What to study, in order
+
+| Dates | Main work | Also |
+|---|---|---|
+| 25 Dec to 4 Jan | All of Accountancy (Track A) | Finish Maths Ch 5 |
+| 5 to 12 Jan | The rest of Applied Maths (Track B) | First Accountancy mock |
+| From 6 Feb | Revision, nearest exam first | The other papers |
+
+## When to sit each paper
+
+| Date | Subject | Paper |
+|---|---|---|
+| Sat 2 Jan | Accountancy | [MOCK_01](../01_Accountancy/MOCK_01.md) |
+"""
+
+
+class Desk(unittest.TestCase):
+    """The study desk, timer, mistakes and chapter ticks, in a pretend ~/study."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.realpath(self.tmp.name)
+        self.study = os.path.join(self.home, 'study')
+        os.makedirs(os.path.join(self.study, '00_Plan'))
+        os.makedirs(os.path.join(self.study, '09_Study_Desk_Data'))
+        self.write('00_Plan/02_STATUS.md', STATUS)
+        self.write('00_Plan/07_COMPLETION_PLAN.md', PLAN)
+        ms = 1797409239295  # 16 Dec 2026, 13:50 India time
+        self.write('09_Study_Desk_Data/study_desk_export.json', json.dumps({
+            'schedule': {'exams': [{'subject': 'accounts', 'date': '2027-02-23'}]},
+            'tables': {
+                'sessions': {'rows': [{'day_date': '2026-12-16', 'subject': 'maths',
+                                       'start_ms': ms, 'end_ms': ms + 60 * 60000}]},
+                'plan_items': {'rows': [{'plan_date': '2026-12-25', 'position': 1, 'subject': 'accounts',
+                                         'text': 'Goodwill sheet', 'done': 0}]},
+            }}))
+        self.env = dict(os.environ, HOME=self.home, MDV_SRS=os.path.join(self.home, 'srs.json'),
+                        MDV_TODAY='2026-12-25', MDV_NOW='2026-12-25T10:00:00')
+        self.env.pop('MDV_STUDY', None)
+
+    def write(self, rel, text):
+        with open(os.path.join(self.study, rel), 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def read(self, rel):
+        with open(os.path.join(self.study, rel), encoding='utf-8') as f:
+            return f.read()
+
+    def mdv(self, *args, now=None, today=None, **kw):
+        env = dict(self.env)
+        if now:
+            env['MDV_NOW'] = now
+        if today:
+            env['MDV_TODAY'] = today
+        return subprocess.run([sys.executable, MDV, *args], env=env, capture_output=True,
+                              text=True, encoding='utf-8', timeout=60, **kw)
+
+    def test_desk_shows_today_progress_and_countdown(self):
+        r = self.mdv('--desk', '--print')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn('Main work: All of Accountancy (Track A)', out)
+        self.assertIn('Accountancy group 2: Goodwill', out)  # first unticked group
+        self.assertIn('1 of 4', out)
+        self.assertIn('1 of 6 chapter groups ticked', out)
+        self.assertIn('04 Jan', out)
+        self.assertIn('60 days left', out)
+        self.assertIn('Goodwill sheet', out)  # today's study-desk plan
+        self.assertIn('MOCK_01', out)  # paper within two weeks
+        self.assertIn('The last session timed in study-desk was on 2026-12-16', out)
+        self.assertNotIn('Progress  ', out.split('\n')[0])  # no stray checklist header
+        self.assertTrue(os.path.exists(os.path.join(self.study, '09_Study_Desk_Data', 'DASHBOARD.md')))
+
+    def test_desk_follows_the_plan_windows(self):
+        out = self.mdv('--desk', '--print', today='2027-01-07', now='2027-01-07T09:00:00').stdout
+        self.assertIn('Main work: The rest of Applied Maths (Track B)', out)
+        self.assertIn('Applied Maths group 1: Calculus (15)', out)
+
+    def test_desk_says_when_the_export_is_stale_or_missing(self):
+        path = os.path.join(self.study, '09_Study_Desk_Data', 'study_desk_export.json')
+        made = time.mktime((2026, 12, 22, 9, 0, 0, 0, 0, -1))  # 3 days before MDV_NOW
+        os.utime(path, (made, made))
+        self.assertIn('export is 3 days old', self.mdv('--desk', '--print').stdout)
+        os.remove(path)
+        out = self.mdv('--desk', '--print').stdout
+        self.assertIn('was not found', out)
+        self.assertIn('export_study_desk.py', out)
+        self.assertIn('Next group', out)  # the plan files still work without the export
+
+    def test_timer_start_stop_logs_minutes(self):
+        self.assertIn('Timer started: Applied Maths - Ch 5', self.mdv('--start', 'maths', 'Ch', '5').stdout)
+        self.assertIn('running since 10:00 (25 min so far)', self.mdv('--timer', now='2026-12-25T10:25:00').stdout)
+        self.assertIn('Stopped Applied Maths: 45 min logged', self.mdv('--stop', now='2026-12-25T10:45:00').stdout)
+        data = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))
+        self.assertIsNone(data['running'])
+        self.assertEqual([(s['subject'], s['minutes']) for s in data['sessions']], [('maths', 45.0)])
+        self.assertIn('Studied today: **45 min**', self.read('09_Study_Desk_Data/DASHBOARD.md'))
+        self.assertIn('No timer is running', self.mdv('--stop').stdout)
+
+    def test_starting_a_new_subject_closes_the_old_one(self):
+        self.mdv('--start', 'acc')
+        out = self.mdv('--start', 'eco', now='2026-12-25T11:30:00').stdout
+        self.assertIn('Stopped Accountancy: 1 h 30 min logged', out)
+        self.mdv('--log', 'english', '40', 'Lost Spring')
+        data = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))
+        self.assertEqual(data['running']['subject'], 'eco')
+        self.assertEqual([(s['subject'], s['minutes']) for s in data['sessions']],
+                         [('accounts', 90.0), ('english', 40.0)])
+
+    def test_bad_subject_and_damaged_timer_file(self):
+        r = self.mdv('--start', 'chemistry')
+        self.assertIn('unknown subject', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.write('09_Study_Desk_Data/mdv_timer.json', '{"half":')
+        r = self.mdv('--start', 'maths')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('Nothing was changed', r.stderr)
+        self.assertEqual(self.read('09_Study_Desk_Data/mdv_timer.json'), '{"half":')
+
+    def test_pomodoro_runs_blocks_and_breaks_then_clears(self):
+        env = dict(self.env)
+        env.pop('MDV_NOW')
+        r = subprocess.run([sys.executable, MDV, '--pomo', 'bst', '--work', '0.02', '--break', '0.01',
+                            '--rounds', '2'], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Block 1 done', r.stdout)
+        self.assertIn('Pomodoro finished', r.stdout)
+        self.assertIsNone(json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['running'])
+
+    def test_mistake_log(self):
+        r = self.mdv('--mistake', 'accounts', 'concept', 'used average profit | not super profit',
+                     '--chapter', 'Goodwill')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.read('00_Plan/MISTAKES.md')
+        self.assertIn('- [ ] 2026-12-25 | Accountancy | Goodwill | concept | used average profit / not '
+                      'super profit | redo 2026-12-28', text)
+        self.assertIn('redo 2026-12-28', self.mdv('--desk', '--print').stdout)
+        later = self.mdv('--desk', '--print', today='2026-12-28', now='2026-12-28T09:00:00').stdout
+        self.assertIn('redo now', later)
+        self.assertIn('Redo 1 logged mistake', later)
+        self.assertIn('must be one of', self.mdv('--mistake', 'accounts', 'silly', 'x').stderr)
+
+    def test_tick_chapter_needs_sparshs_words_and_one_match(self):
+        before = self.read('00_Plan/02_STATUS.md')
+        self.assertIn('--said is required', self.mdv('--tick-chapter', 'accounts', 'goodwill').stderr)
+        self.assertIn('matches', self.mdv('--tick-chapter', 'accounts', 'e', '--said', 'done').stderr)
+        self.assertIn('no Accountancy group matches', self.mdv('--tick-chapter', 'accounts', 'ratios',
+                                                               '--said', 'done').stderr)
+        self.assertEqual(self.read('00_Plan/02_STATUS.md'), before)
+        r = self.mdv('--tick-chapter', 'accounts', 'goodwill', '--said', 'I finished Goodwill')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read('00_Plan/02_STATUS.md'), before.replace('- [ ] Goodwill', '- [x] Goodwill'))
+        self.assertIn('Sparsh said: "I finished Goodwill"', self.read('00_Plan/TICK_LOG.md'))
+        self.assertIn('Already ticked', self.mdv('--tick-chapter', 'accounts', '2', '--said', 'x').stdout)
+        self.mdv('--untick-chapter', 'accounts', '2', '--said', 'not really done')
+        self.assertEqual(self.read('00_Plan/02_STATUS.md'), before)
+
+
 if __name__ == '__main__':
     unittest.main()
