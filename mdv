@@ -1486,6 +1486,13 @@ DRILL_TEXT = {
              'Write the minutes each one took next to it.'),
     'reading': ('For 5 questions from {bank}, underline what is asked and list the given figures '
                 'before you start, then check your answer replies to that exact question.'),
+    # the study-desk website has these three kinds as well
+    'calculation': ('Redo 5 questions from {bank}, writing every working line; do each sum a second time '
+                    'before you look at the answer.'),
+    'formula': ('Write every formula of {notes} from memory, check them against the notes, '
+                'then solve 3 questions from {bank}, writing the formula first each time.'),
+    'presentation': ('Write out 2 full answers from {bank} as in the exam (format, headings, working notes), '
+                     'then compare the layout with the model answer line by line.'),
     'wrong': 'Redo the questions you got wrong, then 3 fresh ones from {bank}.',
 }
 # a habit drill when one kind of mistake is most of the log
@@ -1495,6 +1502,9 @@ HABIT_TEXT = {
     'careless': 'Most mistakes are slips: keep a two-minute check at the end of every answer '
                 '(totals, signs, units, both sides of every entry).',
     'time': 'Most mistakes come from time: do one timed section a day and stop at the board time limit.',
+    'calculation': 'Most mistakes are in the sums: write every working line and do each sum twice.',
+    'formula': 'Most mistakes are formulas: write the formula sheet from memory once a day.',
+    'presentation': 'Most mistakes are in the layout: practise full written answers, not only the final figure.',
     'reading': 'Most mistakes come from misreading: underline the exact ask in every question before writing.',
 }
 STOP_WORDS = set('''a an and are as at be but by did do does for from had has have he her his how i if in
@@ -1610,9 +1620,9 @@ def mistake_entries(D):
     for r in tabs.get('mistakes', {}).get('rows', []):
         mtype = (r.get('type') or '').lower()
         out.append({'source': 'study-desk', 'subject': _subject_of(r.get('subject')),
-                    'chapter': r.get('chapter') or '', 'type': mtype if mtype in MISTAKE_TYPES else 'concept',
+                    'chapter': r.get('chapter') or '', 'type': mtype if mtype in DRILL_TEXT else 'concept',
                     'text': ' '.join((r.get('text') or '').split()), 'date': (r.get('created_local') or '')[:10],
-                    'fixed': (r.get('status') or '').lower() in ('done', 'fixed', 'mastered'),
+                    'fixed': (r.get('status') or '').lower() in ('resolved', 'done', 'fixed', 'mastered'),
                     'redo': (r.get('next_due') or '')[:10]})
     for r in tabs.get('practice_answers', {}).get('rows', []):
         if str(r.get('correct')) in ('0', 'False', 'false'):

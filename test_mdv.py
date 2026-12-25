@@ -478,6 +478,25 @@ class Desk(unittest.TestCase):
         self.assertIn('Accountancy - Goodwill: 2 mistakes', out)
         self.assertIn('overdue since 2026-12-24', out)
 
+    def test_mistakes_report_knows_the_website_types_and_resolved(self):
+        data = json.loads(self.read('09_Study_Desk_Data/study_desk_export.json'))
+        row = {'subject': 'accounts', 'chapter': 'Goodwill', 'next_due': '2026-12-24', 'status': 'open',
+               'created_local': '2026-12-20 10:00'}
+        kinds = ['Calculation', 'Formula', 'Presentation', 'Careless', 'Concept']
+        data['tables']['mistakes'] = {'rows': [dict(row, text=f'slip {k}', type=k) for k in kinds]
+                                      + [dict(row, text='old one', type='Calculation', status='resolved')]}
+        self.write('09_Study_Desk_Data/study_desk_export.json', json.dumps(data))
+        r = self.mdv('--mistakes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('6 logged, 5 still open.', r.stdout)
+        for part in ('calculation 2', 'formula 1', 'presentation 1', 'careless 1', 'concept 1'):
+            self.assertIn(part, r.stdout)
+        for kind, words in (('Calculation', 'do each sum a second time'), ('Formula', 'writing the formula first'),
+                            ('Presentation', 'compare the layout')):
+            data['tables']['mistakes'] = {'rows': [dict(row, text='slip', type=kind)]}
+            self.write('09_Study_Desk_Data/study_desk_export.json', json.dumps(data))
+            self.assertIn(words, self.mdv('--mistakes').stdout)
+
     def test_fix_mistake_adds_one_check_a_week_later(self):
         self.mdv('--mistake', 'eco', 'concept', 'AD gap divided by multiplier', '--chapter', 'Income')
         self.assertIn('numbered 1 to 1', self.mdv('--fix-mistake', '2').stderr)
