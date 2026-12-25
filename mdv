@@ -7,6 +7,7 @@
     mdv --quiz [PATH...]    flashcard quiz from `? Q :: A` lines (--new N caps new cards)
     mdv --due [PATH...]     how many flashcards are due / new / weak
     mdv --desk              study desk: today, progress per subject, timer, exams, cards
+    mdv --tui               the study desk in the terminal: Study, Plan, Board, History, Practice, Library
     mdv --start SUBJ [topic]  start the study stopwatch (--stop ends and logs it, --timer shows it)
     mdv --pomo SUBJ [topic] pomodoro blocks with breaks (--work 50 --break 10 --rounds 4)
     mdv --log SUBJ MIN      log study that was not timed
@@ -703,6 +704,7 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --quiz [FILE_OR_DIR ...] [--new N]
        mdv --due [FILE_OR_DIR ...]
        mdv --desk [--print]
+       mdv --tui
        mdv --start SUBJECT [topic] | --stop | --timer
        mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
        mdv --log SUBJECT MINUTES [topic]
@@ -1706,6 +1708,16 @@ def open_viewer(src, desk=False):
     os.execve(nvim, argv, env)
 
 
+def run_tui():
+    """The terminal study desk (tui.py), under the rich venv when there is one."""
+    tui = os.path.join(HERE, 'tui.py')
+    if not os.path.exists(tui):
+        sys.exit('mdv: tui.py is missing next to mdv')
+    v = os.path.expanduser('~/.local/share/mdv-studio-venv/bin/python')
+    py = v if os.path.exists(v) else sys.executable
+    os.execv(py, [py, tui])
+
+
 def main():
     flags, vals, pos = parse_args(sys.argv[1:])
 
@@ -1739,6 +1751,9 @@ def main():
 
     if '--desk' in flags:
         return run_desk('--print' in flags or not sys.stdout.isatty())
+
+    if '--tui' in flags:
+        return run_tui()
 
     # ---- study desk: timer, pomodoro, manual log, mistakes, chapter ticks
     if '--start' in flags:
