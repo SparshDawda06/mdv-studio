@@ -295,6 +295,40 @@ class Desk(unittest.TestCase):
         self.assertIn('was not logged (50 min)', self.mdv('--timer', now='2026-12-25T14:00:00').stdout)
         self.assertIn('50 min logged', self.mdv('--stop', now='2026-12-25T14:00:00').stdout)
 
+    def test_stopping_a_timer_after_more_than_4_hours_warns(self):
+        def ran(start, stop, *cmd):
+            self.mdv('--start', 'maths', now=start)
+            r = self.mdv(*(cmd or ('--stop',)), now=stop)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        self.assertNotIn('Warning', ran('2026-12-25T10:00:00', '2026-12-25T14:00:00'))  # exactly 4 hours
+        out = ran('2026-12-25T10:00:00', '2026-12-25T14:01:00')
+        self.assertIn('4 h 01 min logged', out)
+        self.assertIn('Warning: that timer ran 4 h 01 min, over 4 hours', out)
+        # starting another subject stops the old timer, so it warns too
+        out = ran('2026-12-25T10:00:00', '2026-12-25T15:00:00', '--start', 'eco')
+        self.assertIn('Warning: that timer ran 5 h 00 min', out)
+        self.assertIn('Timer started: Economics', out)
+        self.mdv('--stop', now='2026-12-25T15:00:10')
+        # so does a pomodoro
+        out = ran('2026-12-25T10:00:00', '2026-12-25T15:00:00',
+                  '--pomo', 'bst', '--work', '0.02', '--rounds', '1')
+        self.assertEqual(out.count('Warning'), 1)
+
+    def test_long_timer_past_midnight_warns_once_and_keeps_the_log(self):
+        self.mdv('--start', 'eco', now='2026-12-25T22:00:00')
+        out = self.mdv('--stop', now='2026-12-26T03:00:00', today='2026-12-26').stdout
+        self.assertEqual(out.count('Warning: that timer ran 5 h 00 min'), 1)
+        data = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))
+        self.assertEqual([s['minutes'] for s in data['sessions']], [120.0, 180.0])
+
+    def test_dead_pomodoro_stopped_hours_later_does_not_warn(self):
+        self.write('09_Study_Desk_Data/mdv_timer.json', json.dumps({'running': {
+            'subject': 'bst', 'topic': '', 'kind': 'pomo', 'start': '2026-12-25T09:00:00',
+            'until': '2026-12-25T09:50:00'}, 'sessions': []}))
+        self.assertNotIn('Warning', self.mdv('--stop', now='2026-12-25T15:00:00').stdout)
+
     def test_pomodoro_leaves_a_timer_started_elsewhere_alone(self):
         env = dict(self.env)
         env.pop('MDV_NOW')

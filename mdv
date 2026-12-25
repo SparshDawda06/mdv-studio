@@ -1049,6 +1049,16 @@ def close_running(data, at=None):
     return s
 
 
+LONG_TIMER_MIN = 240  # a timer stopped after more than this was probably left running
+
+
+def print_long_warning(s):
+    """Warn when the stopped block ran more than 4 hours. The logged time is not changed."""
+    if s and s['minutes'] > LONG_TIMER_MIN:
+        print(f'Warning: that timer ran {hm(s["minutes"])}, over 4 hours. Forgot to stop it? '
+              f'All of it was logged in {timer_path()}.')
+
+
 def refresh_desk_quietly():
     """Rebuild DASHBOARD.md after a change, so an open desk view follows along."""
     try:
@@ -1066,6 +1076,7 @@ def timer_start(subject, topic='', kind='timer'):
     refresh_desk_quietly()
     if ended:
         print(f'Stopped {desk_name(ended["subject"])}: {hm(ended["minutes"])} logged.')
+        print_long_warning(ended)
     print(f'Timer started: {desk_name(subject)}{(" - " + topic) if topic else ""} at {now():%H:%M}. '
           'Stop it with: mdv --stop')
 
@@ -1083,6 +1094,7 @@ def timer_stop():
         print('Break ended.')
     elif s:
         print(f'Stopped {desk_name(s["subject"])}: {hm(s["minutes"])} logged ({s["start"][11:16]} to {s["end"][11:16]}).')
+        print_long_warning(s)
     else:
         print('Stopped. Less than a minute, so nothing was logged.')
     return s
@@ -1201,6 +1213,7 @@ def _pomo_rounds(subject, topic, work, brk, rounds, tty, done_min):
         ended = close_running(data)
         if ended:
             print(f'Stopped the earlier {desk_name(ended["subject"])} timer: {hm(ended["minutes"])} logged.')
+            print_long_warning(ended)
         at = now()
         mine = {'subject': subject, 'topic': topic, 'kind': 'pomo', 'start': at.isoformat(timespec='seconds'),
                 'until': (at + datetime.timedelta(minutes=work)).isoformat(timespec='seconds')}

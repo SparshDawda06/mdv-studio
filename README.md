@@ -83,8 +83,9 @@ shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
 
 Subjects: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time). Mistake types:
 `concept`, `careless`, `time`, `reading`. Time on this PC is kept in
-`09_Study_Desk_Data/mdv_timer.json`; mistakes in `00_Plan/MISTAKES.md`; every chapter tick, with
-the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
+`09_Study_Desk_Data/mdv_timer.json`. Stopping a timer that ran more than 4 hours prints a warning,
+in case it was left running; the full time is still logged. Mistakes are in
+`00_Plan/MISTAKES.md`; every chapter tick, with the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
 
 ## Study agent
 

@@ -46,6 +46,7 @@ They are tested and change one thing at a time. Prefer them over editing those f
 
 SUBJECT is one of: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time only).
 Mistake TYPE is one of: `concept`, `careless`, `time`, `reading`.
+If stopping a timer warns that it ran over 4 hours, ask Sparsh whether that time is right.
 Do not start a pomodoro (`mdv --pomo`) yourself: it runs in the foreground. Tell Sparsh the command.
 
 ## Hard rules
