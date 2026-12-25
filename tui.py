@@ -803,6 +803,8 @@ def loop(stdscr):
             put(stdscr, h - 2, x, [(shown, 'sel')], w, fill='sel')
             return (h - 2, x + len(shown))
         hint = 'answering... (K stops)' if busy else 'i or Enter to ask a question'
+        if busy and time.time() - AGENT.started > 60 and AGENT.log and AGENT.log[-1] == ['ai', '']:
+            hint = 'no words yet: the local model may be busy with other work. K stops.'
         put(stdscr, h - 2, x, [(hint, 'pdim')], w)
         return None
 
