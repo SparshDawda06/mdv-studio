@@ -280,6 +280,33 @@ class Desk(unittest.TestCase):
         self.assertIn('Pomodoro finished', r.stdout)
         self.assertIsNone(json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['running'])
 
+    def test_timer_past_midnight_splits_by_day_and_today_counts_running(self):
+        self.mdv('--start', 'eco', now='2026-12-25T23:50:00')
+        out = self.mdv('--timer', now='2026-12-26T00:10:00', today='2026-12-26').stdout
+        self.assertIn('Economics 10 min (total 10 min, with the running timer)', out)
+        self.mdv('--stop', now='2026-12-26T00:40:00', today='2026-12-26')
+        days = [(s['day'], s['minutes']) for s in json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['sessions']]
+        self.assertEqual(days, [('2026-12-25', 10.0), ('2026-12-26', 40.0)])
+
+    def test_dead_pomodoro_block_counts_only_its_planned_length(self):
+        self.write('09_Study_Desk_Data/mdv_timer.json', json.dumps({'running': {
+            'subject': 'bst', 'topic': '', 'kind': 'pomo', 'start': '2026-12-25T09:00:00',
+            'until': '2026-12-25T09:50:00'}, 'sessions': []}))
+        self.assertIn('was not logged (50 min)', self.mdv('--timer', now='2026-12-25T14:00:00').stdout)
+        self.assertIn('50 min logged', self.mdv('--stop', now='2026-12-25T14:00:00').stdout)
+
+    def test_pomodoro_leaves_a_timer_started_elsewhere_alone(self):
+        env = dict(self.env)
+        env.pop('MDV_NOW')
+        p = subprocess.Popen([sys.executable, MDV, '--pomo', 'bst', '--work', '0.03', '--break', '0.01',
+                              '--rounds', '2'], env=env, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+        time.sleep(0.8)
+        subprocess.run([sys.executable, MDV, '--start', 'maths'], env=env, capture_output=True, timeout=30)
+        out, _ = p.communicate(timeout=60)
+        self.assertIn('changed in another window', out)
+        run = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['running']
+        self.assertEqual((run['subject'], run['kind']), ('maths', 'timer'))
+
     def test_mistake_log(self):
         r = self.mdv('--mistake', 'accounts', 'concept', 'used average profit | not super profit',
                      '--chapter', 'Goodwill')

@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import signal
 import time
 import urllib.parse
 
@@ -574,7 +575,10 @@ INTERVALS = [1, 2, 4, 8, 16, 32]  # days between reviews for boxes 1..6
 
 def today():
     t = os.environ.get('MDV_TODAY')
-    return datetime.date.fromisoformat(t) if t else datetime.date.today()
+    if t:
+        return datetime.date.fromisoformat(t)
+    n = os.environ.get('MDV_NOW')  # a pretend moment also sets the pretend day
+    return datetime.datetime.fromisoformat(n).date() if n else datetime.date.today()
 
 
 def srs_path():
@@ -1008,22 +1012,40 @@ def session_minutes(s):
     return float(s.get('minutes') or 0)
 
 
+def block_end(run, at):
+    """When the running block really ended: now, or its planned end if the pomodoro window
+    was closed or killed and nobody stopped the block (so a dead block cannot count hours)."""
+    until = run.get('until')
+    if until and run.get('kind') == 'pomo':
+        return min(at, datetime.datetime.fromisoformat(until))
+    return at
+
+
 def close_running(data, at=None):
-    """Stop the running block (if any) and log it. Returns the logged session or None."""
+    """Stop the running block (if any) and log it. A block that runs past midnight is logged
+    as one session per day. Returns the logged session (the last piece) or None."""
     run = data.get('running')
     data['running'] = None
     if not run or run.get('kind') == 'break':
         return None
-    at = at or now()
     start = datetime.datetime.fromisoformat(run['start'])
-    mins = max(0.0, (at - start).total_seconds() / 60.0)
+    end = block_end(run, at or now())
+    mins = max(0.0, (end - start).total_seconds() / 60.0)
     if mins < 0.5:
         return None  # a mis-press, not study
-    s = {'id': max([x.get('id', 0) for x in data['sessions']] + [0]) + 1,
-         'day': start.date().isoformat(), 'subject': run['subject'], 'topic': run.get('topic', ''),
-         'start': run['start'], 'end': at.isoformat(timespec='seconds'),
-         'minutes': round(mins, 1), 'kind': run.get('kind', 'timer')}
-    data['sessions'].append(s)
+    s = None
+    a = start
+    while a < end:
+        b = min(end, datetime.datetime.combine(a.date() + datetime.timedelta(days=1), datetime.time()))
+        piece = (b - a).total_seconds() / 60.0
+        if piece >= 0.05 or s is None:
+            s = {'id': max([x.get('id', 0) for x in data['sessions']] + [0]) + 1,
+                 'day': a.date().isoformat(), 'subject': run['subject'], 'topic': run.get('topic', ''),
+                 'start': a.isoformat(timespec='seconds'), 'end': b.isoformat(timespec='seconds'),
+                 'minutes': round(piece, 1), 'kind': run.get('kind', 'timer')}
+            data['sessions'].append(s)
+        a = b
+    s = dict(s, minutes=round(mins, 1), start=run['start'])  # what the caller reports: the whole block
     return s
 
 
@@ -1087,8 +1109,12 @@ def running_line(run, at=None):
     if run.get('kind') == 'break':
         end = run.get('until', '')
         return f'On a break since {start:%H:%M}' + (f', until {end[11:16]}' if end else '') + '.'
-    mins = (at - start).total_seconds() / 60.0
+    end = block_end(run, at)
+    mins = max(0.0, (end - start).total_seconds() / 60.0)
     topic = f' - {run["topic"]}' if run.get('topic') else ''
+    if end < at:  # the pomodoro window was closed before the block was logged
+        return (f'{desk_name(run["subject"])}{topic}: pomodoro block from {start:%H:%M} ended at {end:%H:%M} '
+                f'but was not logged ({hm(mins)}). mdv --stop logs it.')
     how = 'pomodoro block' if run.get('kind') == 'pomo' else 'timer'
     return f'{desk_name(run["subject"])}{topic}: {how} running since {start:%H:%M} ({hm(mins)} so far).'
 
@@ -1102,9 +1128,15 @@ def timer_status():
     for s in data['sessions']:
         if s.get('day') == day:
             per[s['subject']] = per.get(s['subject'], 0) + session_minutes(s)
+    if run and run.get('kind') != 'break':  # the running block counts too (only its part today)
+        at = now()
+        start = max(datetime.datetime.fromisoformat(run['start']), datetime.datetime.combine(today(), datetime.time()))
+        live = max(0.0, (block_end(run, at) - start).total_seconds() / 60.0)
+        if live >= 0.5:
+            per[run['subject']] = per.get(run['subject'], 0) + live
     if per:
         print('Today on this PC: ' + ', '.join(f'{desk_name(k)} {hm(v)}' for k, v in per.items())
-              + f' (total {hm(sum(per.values()))}).')
+              + f' (total {hm(sum(per.values()))}' + (', with the running timer' if run and run.get('kind') != 'break' else '') + ').')
     else:
         print('Nothing timed on this PC today yet.')
 
@@ -1141,18 +1173,51 @@ def run_pomo(subject, topic, work, brk, rounds):
     print(f'Pomodoro: {desk_name(subject)}{(" - " + topic) if topic else ""}, '
           f'{rounds} blocks of {work:g} min with {brk:g} min breaks. Ctrl-C stops and logs the time so far.')
     done_min = 0.0
+    old_signals = {}
+
+    def as_ctrl_c(signum, frame):  # closing the window or a kill logs the block like Ctrl-C
+        raise KeyboardInterrupt
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        try:
+            old_signals[sig] = signal.signal(sig, as_ctrl_c)
+        except (ValueError, OSError):
+            pass
+    try:
+        _pomo_rounds(subject, topic, work, brk, rounds, tty, done_min)
+    finally:
+        for sig, h in old_signals.items():
+            signal.signal(sig, h)
+
+
+def ours(data, mine):
+    """Is the running block still the one this pomodoro started (not one started in another window)?"""
+    run = data.get('running') or {}
+    return bool(mine) and run.get('start') == mine.get('start') and run.get('kind') == mine.get('kind')
+
+
+def _pomo_rounds(subject, topic, work, brk, rounds, tty, done_min):
     for r in range(1, rounds + 1):
         data = load_timer(strict=True)
         ended = close_running(data)
         if ended:
             print(f'Stopped the earlier {desk_name(ended["subject"])} timer: {hm(ended["minutes"])} logged.')
-        data['running'] = {'subject': subject, 'topic': topic, 'kind': 'pomo',
-                           'start': now().isoformat(timespec='seconds')}
+        at = now()
+        mine = {'subject': subject, 'topic': topic, 'kind': 'pomo', 'start': at.isoformat(timespec='seconds'),
+                'until': (at + datetime.timedelta(minutes=work)).isoformat(timespec='seconds')}
+        data['running'] = mine
         save_timer(data)
         refresh_desk_quietly()
-        finished = countdown(f'Block {r}/{rounds}  {desk_name(subject)}', work, tty)
+        try:
+            finished = countdown(f'Block {r}/{rounds}  {desk_name(subject)}', work, tty)
+        except KeyboardInterrupt:
+            finished = False
         data = load_timer(strict=True)
-        s = close_running(data)
+        if not ours(data, mine):
+            # someone ran mdv --stop or --start elsewhere: that already logged this block; leave theirs alone
+            print('\nThe timer was stopped or changed in another window, so this pomodoro has ended. '
+                  'That window logged this block' + (f'; earlier blocks: {hm(done_min)}.' if done_min else '.'))
+            return
+        s = close_running(data, min(now(), datetime.datetime.fromisoformat(mine['until'])))
         if s:
             done_min += s['minutes']
         if not finished or r == rounds:
@@ -1161,13 +1226,20 @@ def run_pomo(subject, topic, work, brk, rounds):
             if not finished:
                 print(f'Stopped. {hm(s["minutes"]) if s else "Less than a minute"} logged for this block.')
             break
-        data['running'] = {'subject': subject, 'kind': 'break', 'start': now().isoformat(timespec='seconds'),
-                           'until': (now() + datetime.timedelta(minutes=brk)).isoformat(timespec='seconds')}
+        mine = {'subject': subject, 'kind': 'break', 'start': now().isoformat(timespec='seconds'),
+                'until': (now() + datetime.timedelta(minutes=brk)).isoformat(timespec='seconds')}
+        data['running'] = mine
         save_timer(data)
         refresh_desk_quietly()
         print(f'\aBlock {r} done ({hm(s["minutes"]) if s else "0 min"} logged). Break for {brk:g} min: stand up, water, no phone.')
-        rested = countdown('Break', brk, tty)
+        try:
+            rested = countdown('Break', brk, tty)
+        except KeyboardInterrupt:
+            rested = False
         data = load_timer(strict=True)
+        if not ours(data, mine):
+            print('\nA timer was started or stopped in another window, so this pomodoro has ended.')
+            break
         close_running(data)
         save_timer(data)
         refresh_desk_quietly()
