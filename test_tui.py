@@ -124,7 +124,22 @@ class Tui(unittest.TestCase):
 
     def test_a_wrong_mistake_type_is_refused_before_the_text(self):
         self.assertIn('Nothing was logged', self.keys('Practice', 'm', 'maths', 'silly'))  # no third question
-        self.assertTrue(self.keys('Practice', 'm', 'maths', 'Concept', 'sign').startswith('Logged:'))
+        self.assertTrue(self.keys('Practice', 'm', 'maths', 'Concept', 'Calculus', 'sign').startswith('Logged:'))
+
+    def test_fixing_a_mistake_adds_one_check_a_week_later(self):
+        self.keys('Practice', 'm', 'acc', 'concept', 'Goodwill', 'used average profit')
+        self.assertEqual(self.keys('Practice', 'f', '1'),
+                         'Fixed mistake 1, check again on 2027-01-01: Accountancy, used average profit')
+        self.assertEqual(self.keys('Practice', 'f', '1'), 'Fixed mistake 1 for good: Accountancy, used average profit')
+        self.assertIn('No open mistakes', self.keys('Practice', 'f'))
+
+    def test_a_drill_timer_shows_the_long_timer_warning_first(self):
+        self.keys('Practice', 'm', 'acc', 'concept', 'Goodwill', 'used average profit')
+        self.timer({'subject': 'eco', 'topic': '', 'kind': 'timer', 'start': '2026-12-25T08:00:00'})
+        msg = self.keys('Practice', 's', '1')
+        self.assertTrue(msg.startswith('Warning: that timer ran 6 h 00 min'), msg)
+        self.assertIn('Timer started: Accountancy - drill: Goodwill', msg)
+        self.assertIn('x on the Study tab stops it.', msg)
 
     # ---- drawing
 

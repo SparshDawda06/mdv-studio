@@ -416,6 +416,86 @@ class Desk(unittest.TestCase):
         self.assertIn('Redo 1 logged mistake', later)
         self.assertIn('must be one of', self.mdv('--mistake', 'accounts', 'silly', 'x').stderr)
 
+    def test_mistakes_report_says_so_when_nothing_is_logged(self):
+        r = self.mdv('--mistakes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('No mistakes logged yet', r.stdout)
+        self.assertNotIn('Drills, most urgent first', r.stdout)
+        self.assertNotIn('Drills from these mistakes', self.mdv('--desk', '--print').stdout)
+
+    def test_mistakes_report_finds_weak_spots_and_points_drills_at_files(self):
+        for rel in ('01_Accountancy/notes', '01_Accountancy/question_bank', '04_Applied_Maths/notes/U3_Calculus',
+                    '04_Applied_Maths/question_bank'):
+            os.makedirs(os.path.join(self.study, rel))
+        self.write('01_Accountancy/notes/02_Goodwill.md', '# Goodwill\n## Super profit method\n')
+        self.write('01_Accountancy/question_bank/02_Goodwill.md', '# Goodwill questions\n')
+        self.write('01_Accountancy/question_bank/03_Admission.md', '# Admission questions\n')
+        os.makedirs(os.path.join(self.study, '01_Accountancy/question_bank/drills'))
+        self.write('01_Accountancy/question_bank/drills/03_Admission_Drill.md', '# Admission drill\n')
+        self.write('04_Applied_Maths/notes/U3_Calculus/Ch06_Applications_of_Derivatives.md',
+                   '# Applications of derivatives\n## Marginal cost\n')
+        self.write('04_Applied_Maths/question_bank/01_Calculus.md', '# Calculus questions\n')
+        self.mdv('--mistake', 'accounts', 'concept', 'goodwill: used average profit, not super profit', '--chapter', 'Goodwill')
+        self.mdv('--mistake', 'accounts', 'concept', 'goodwill hidden goodwill formula')
+        self.mdv('--mistake', 'accounts', 'careless', 'sacrifice ratio added wrongly', '--chapter', 'Admission')
+        self.mdv('--mistake', 'maths', 'careless', 'sign slip in the derivative of marginal cost')
+        r = self.mdv('--mistakes', today='2026-12-30', now='2026-12-30T09:00:00')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn('4 logged, 4 still open.', out)
+        self.assertIn('Accountancy - Goodwill: 2 mistakes (concept). This is a weak spot.', out)
+        self.assertIn('4 redos are overdue', out)
+        self.assertIn('"goodwill" (2 times)', out)
+        self.assertNotIn('Most mistakes are', out)  # concept 2, careless 2: no kind leads
+        first = out.split('Drills, most urgent first:')[1].split('\n  2.')[0]
+        self.assertIn('Accountancy - Goodwill', first)
+        self.assertIn('01_Accountancy/notes/02_Goodwill.md', first)
+        self.assertIn('01_Accountancy/question_bank/02_Goodwill.md', first)
+        self.assertIn('overdue since 2026-12-28', first)
+        self.assertIn('Applied Maths - Calculus: First redo', out)
+        self.assertIn('Redo 5 questions from 04_Applied_Maths/question_bank/01_Calculus.md', out)
+        self.assertIn('2 chapters were guessed', out)
+        self.assertIn('01_Accountancy/question_bank/drills/03_Admission_Drill.md (also in study-desk Practice)', out)
+        self.assertNotIn('2.', self.mdv('--mistakes', 'maths').stdout.split('Drills')[1])
+        self.assertIn('Drills from these mistakes', self.mdv('--desk', '--print').stdout)
+        # the log itself is not changed by the report
+        self.assertIn('| Accountancy |  | concept | goodwill hidden goodwill formula |', self.read('00_Plan/MISTAKES.md'))
+
+    def test_mistakes_report_reads_study_desk_and_practice_answers(self):
+        data = json.loads(self.read('09_Study_Desk_Data/study_desk_export.json'))
+        data['tables']['mistakes'] = {'rows': [
+            {'subject': 'accounts', 'chapter': 'Goodwill', 'text': 'capitalisation method wrong', 'type': 'concept',
+             'status': 'open', 'next_due': '2026-12-24', 'created_local': '2026-12-20 10:00'}]}
+        data['tables']['practice_answers'] = {'rows': [
+            {'question_id': 'q7', 'file': '01_Accountancy/question_bank/02_Goodwill.md', 'subject': 'accounts',
+             'correct': 0, 'at_local': '2026-12-22 18:00'},
+            {'question_id': 'q8', 'file': '01_Accountancy/question_bank/02_Goodwill.md', 'subject': 'accounts',
+             'correct': 1, 'at_local': '2026-12-22 18:05'}]}
+        self.write('09_Study_Desk_Data/study_desk_export.json', json.dumps(data))
+        out = self.mdv('--mistakes').stdout
+        self.assertIn('2 logged, 2 still open.', out)
+        self.assertIn('study-desk 1, practice 1', out)
+        self.assertIn('Accountancy - Goodwill: 2 mistakes', out)
+        self.assertIn('overdue since 2026-12-24', out)
+
+    def test_fix_mistake_adds_one_check_a_week_later(self):
+        self.mdv('--mistake', 'eco', 'concept', 'AD gap divided by multiplier', '--chapter', 'Income')
+        self.assertIn('numbered 1 to 1', self.mdv('--fix-mistake', '2').stderr)
+        r = self.mdv('--fix-mistake', '1', today='2026-12-28')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Check again on 2027-01-04', r.stdout)
+        text = self.read('00_Plan/MISTAKES.md')
+        self.assertIn('- [x] 2026-12-25 | Economics | Income | concept | AD gap divided by multiplier |', text)
+        self.assertIn('- [ ] 2026-12-28 | Economics | Income | concept | check again: AD gap divided by '
+                      'multiplier | redo 2027-01-04', text)
+        early = self.mdv('--mistakes', today='2027-01-01').stdout
+        self.assertIn('1 logged, 0 still open.', early)  # the check is not a new mistake
+        due = self.mdv('--mistakes', today='2027-01-04').stdout
+        self.assertIn('Check again, without notes: AD gap divided by multiplier', due)
+        r = self.mdv('--fix-mistake', '1', today='2027-01-04')
+        self.assertIn('Fixed for good', r.stdout)
+        self.assertEqual(self.read('00_Plan/MISTAKES.md').count('check again'), 1)
+
     def test_tick_chapter_needs_sparshs_words_and_one_match(self):
         before = self.read('00_Plan/02_STATUS.md')
         self.assertIn('--said is required', self.mdv('--tick-chapter', 'accounts', 'goodwill').stderr)
@@ -472,6 +552,8 @@ class Desk(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.study, '00_Plan', 'TICK_LOG.md')))
 
     def test_agent_brief_keeps_the_rules(self):
+        with open(os.path.join(os.path.dirname(MDV), 'agent', 'STUDY_AGENT.md'), encoding='utf-8') as f:
+            self.assertIn('mdv --mistakes', f.read())
         with open(os.path.join(os.path.dirname(MDV), 'agent', 'STUDY_AGENT.md'), encoding='utf-8') as f:
             brief = f.read()
         for rule in ('--tick-chapter', '--said', 'tick_status', 'force: true', 'No emojis', '~/study-desk',

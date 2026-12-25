@@ -12,9 +12,10 @@ Keys: h and l (or the left and right arrows, or Tab) switch tabs. j and k (or th
 up and down arrows) scroll, PgUp and PgDn page, g and G go to the top and the
 bottom. 1 to 5 start a subject timer on the Study tab, x stops, p starts a
 pomodoro, L logs minutes. On Plan, t ticks a chapter (it asks for your words).
-On Practice, f fixes a mistake, m logs one, c runs the flashcard quiz. On
-Library, Enter opens a folder or a note in neovim, u goes up. Esc cancels any
-question these keys ask at the bottom, and nothing changes.
+On Practice, f fixes a mistake, m logs one, s starts a suggested drill's
+timer, o opens its notes, c runs the flashcard quiz. On Library, Enter opens a
+folder or a note in neovim, u goes up. Esc cancels any question these keys ask
+at the bottom, and nothing changes.
 
 a opens the AI panel on any tab: pi on the local qwen4 with the study brief and
 the text of the tab you are on. Press i or Enter, type a question, Enter sends; the answer
@@ -61,7 +62,7 @@ FOOT = {
     'Plan': 't tick a group · ' + NAV,
     'Board': NAV,
     'History': NAV,
-    'Practice': 'f fix mistake · m log mistake · c quiz · ' + NAV,
+    'Practice': 'f fix · m log mistake · s/o drill timer/notes · c quiz · ' + NAV,
     'Library': 'Enter open · u up · j/k select · g/G first/last · a AI · h/l tabs · ? help · q quit',
 }
 HELP = [
@@ -70,7 +71,8 @@ HELP = [
     ('Plan', ['t   tick a group: subject, number, your own words',
               '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
     ('Board and History', ['   read only: exam countdown, pace per subject, weeks', '   to the last exam, papers; the last 7 days']),
-    ('Practice', ['f   fix the mistake you name (marks it done)', 'm   log a new mistake',
+    ('Practice', ['f   fix the mistake you name (adds a check a week later)', 'm   log a new mistake',
+                  's   start the timer for a drill · o   open its notes',
                   'c   the flashcard quiz (comes back here after)']),
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
                  'j/k   move the selection; g/G first and last']),
@@ -269,7 +271,16 @@ def data():
         CACHE['D'] = mdv.desk_data()
         CACHE['cards'] = mdv.find_cards([mdv.default_study()])
         CACHE['srs'] = mdv.load_srs()
+        CACHE['A'] = None  # mistake patterns: worked out when Practice is first drawn
     return CACHE['D'], CACHE['cards'], CACHE['srs']
+
+
+def analysis():
+    """Mistake patterns and drills, cached with the desk data."""
+    D = data()[0]
+    if CACHE.get('A') is None:
+        CACHE['A'] = mdv.mistake_analysis(D)
+    return CACHE['A']
 
 
 def today_minutes(D, tstr):
@@ -577,6 +588,23 @@ def practice_rows(D, cards, srs, at):
         L.append([(f'  {i:>2}. ', 'dim'), (f'{mdv.desk_name(m["subject"])}', 'acc'),
                   (f' · {m["chapter"]}' if m['chapter'] else '', 'dim'), (f' [{m["type"]}] ', 'dim'),
                   (m['text'][:60], ''), (f'  redo {m["redo"]}', st)])
+    A = analysis()
+    L += ['', head('Patterns', 'from MISTAKES.md and study-desk; mdv --mistakes prints them'), '']
+    if not A['entries']:
+        L.append([('  No mistakes logged yet, so no patterns. Press m after every wrong question.', 'dim')])
+    width = max(40, min(100, getattr(curses, 'COLS', 100) - 8))
+    for p in A['patterns']:
+        for k, part in enumerate(textwrap.wrap(p, width)):
+            L.append([('  - ' if k == 0 else '    ', 'dim'), (part, '')])
+    L += ['', head('Drills', 's starts the timer for one, o opens its notes'), '']
+    if A['entries'] and not A['drills']:
+        L.append([('  None: every logged mistake is fixed.', 'ok')])
+    for i, d in enumerate(A['drills'], 1):
+        where = ' · '.join(x for x in (mdv.desk_name(d['subject']) if d['subject'] else '', d['chapter']) if x)
+        L.append([(f'  {i:>2}. ', 'dim'), (where or 'Habit', 'acc'), (f'  ({d["why"]})',
+                  'due' if 'due' in d['why'] else 'dim')])
+        for part in textwrap.wrap(d['do'], width - 4):
+            L.append([('      ', ''), (part, '')])
     L += ['', head('Flashcards', 'c starts the quiz'), '']
     due = sum(1 for c in cards if c['id'] in srs and srs[c['id']]['due'] <= tstr)
     new = sum(1 for c in cards if c['id'] not in srs)
@@ -1251,9 +1279,16 @@ def stopped_msg(out):
     return '\n'.join(sorted(out.splitlines(), key=lambda x: not x.startswith('Warning:')))
 
 
-def started_msg(out):
+def started_msg(out, how='x stops it.'):
     """timer_start's words, with the TUI key instead of the command line."""
-    return stopped_msg(out.replace('Stop it with: mdv --stop', 'x stops it.'))
+    return stopped_msg(out.replace('Stop it with: mdv --stop', how))
+
+
+def fixed_msg(n, m, out):
+    """fix_mistake's words for the footer: the date of the second check before the long text."""
+    again = re.search(r'Check again on (\S+)', out)
+    how = f', check again on {again.group(1)}' if again else ' for good'
+    return f'Fixed mistake {n}{how}: {mdv.desk_name(m["subject"])}, {m["text"].removeprefix(mdv.RECHECK)[:60]}'
 
 
 def ticked_msg(out):
@@ -1320,7 +1355,7 @@ def _tab_key(stdscr, state, k):
             if not open_m:
                 state['msg'] = 'No open mistakes to fix.'
                 return None
-            n_line = ask(stdscr, f'mistake number to fix (1 to {len(open_m)}):')
+            n_line = ask(stdscr, f'number of the mistake you redid right (1 to {len(open_m)}):')
             try:
                 idx = int(n_line) - 1
             except ValueError:
@@ -1329,18 +1364,17 @@ def _tab_key(stdscr, state, k):
             if 0 <= idx < len(open_m):
                 m = open_m[idx]  # the one on screen when you answered; find it again, the file may have moved
                 same = lambda x: all(x[f] == m[f] for f in ('date', 'subject', 'type', 'text', 'redo'))
-                now = [x for x in mdv.read_mistakes() if not x['fixed'] and same(x)]
+                now = [n for n, x in enumerate((x for x in mdv.read_mistakes() if not x['fixed']), 1) if same(x)]
                 if not now:
                     state['msg'] = 'That mistake changed or is already fixed. Nothing changed.'
                     return None
-                act(state, mdv.toggle_checkbox, mdv.mistakes_path(), now[0]['line'])
-                if state['msg'] == 'ticked':
-                    state['msg'] = f'Fixed mistake {idx + 1}: {mdv.desk_name(m["subject"])}, {m["text"][:60]}'
+                act(state, mdv.fix_mistake, now[0], pick=lambda o: fixed_msg(idx + 1, m, o))
             else:
                 state['msg'] = f'No mistake {n_line}. Nothing changed.'
         elif k == ord('m'):
             try:
-                key = mdv.subject_key(ask(stdscr, 'mistake in which subject (accounts, maths, english, eco, bst):'))
+                key = mdv.subject_key(ask(stdscr, 'mistake in which subject (accounts, maths, english, eco, bst):'),
+                                      allow_other=False)
             except SystemExit as e:
                 state['msg'] = one_line(e.code)
                 return None
@@ -1348,11 +1382,32 @@ def _tab_key(stdscr, state, k):
             if mtype not in mdv.MISTAKE_TYPES:  # said now, not after you typed the whole mistake
                 state['msg'] = f'The type must be one of: {", ".join(mdv.MISTAKE_TYPES)}. Nothing was logged.'
                 return None
+            chapter = ask(stdscr, 'chapter (Enter to let mdv guess):')
             text = ask(stdscr, 'what went wrong:')
-            act(state, mdv.add_mistake, key, mtype, text,
+            act(state, mdv.add_mistake, key, mtype, text, chapter,
                 pick=lambda o: 'Logged: ' + clean(o.splitlines()[-1].lstrip('- [ ]')) if o else '')
         elif k == ord('c'):
             return ('quiz',)
+        elif k in (ord('s'), ord('o')):
+            drills = analysis()['drills']
+            if not drills:
+                state['msg'] = 'no drills yet: log mistakes with m first.'
+                return None
+            n_line = ask(stdscr, f'drill number (1-{len(drills)}): ')
+            try:
+                d = drills[int(n_line) - 1]
+            except (ValueError, IndexError):
+                state['msg'] = 'no such drill.'
+                return None
+            if k == ord('o'):
+                if d['files']:
+                    return ('note', d['files'][0])
+                state['msg'] = 'that drill has no notes file.'
+            elif not d['subject']:
+                state['msg'] = 'a habit drill has no subject to time.'
+            else:
+                act(state, mdv.timer_start, d['subject'], f'drill: {d["chapter"] or d["kind"]}',
+                    pick=lambda o: started_msg(o, 'x on the Study tab stops it.'))
     elif tab == 'Library':
         if k in (10, 13, curses.KEY_ENTER):
             cur = state['stack'][-1] if state['stack'] else mdv.default_study()

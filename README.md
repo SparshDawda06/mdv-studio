@@ -87,6 +87,8 @@ shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
 | Pomodoro blocks with breaks | `mdv --pomo accounts --work 50 --break 10 --rounds 3` |
 | Log time you did not time | `mdv --log eco 40 Money and banking` |
 | Log a mistake (redo in 3 days) | `mdv --mistake accounts concept "what went wrong" --chapter Goodwill` |
+| See mistake patterns and drills | `mdv --mistakes` (or `mdv --mistakes accounts`) |
+| A redo came out right | `mdv --fix-mistake 2` (number from the open list; adds a check a week later) |
 | List chapter groups and numbers | `mdv --chapters accounts` |
 | Tick a finished chapter group | `mdv --tick-chapter accounts 2 --said "I finished Goodwill"` |
 
@@ -95,6 +97,33 @@ Subjects: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time). M
 `09_Study_Desk_Data/mdv_timer.json`. Stopping a timer that ran more than 4 hours prints a warning,
 in case it was left running; the full time is still logged. Mistakes are in
 `00_Plan/MISTAKES.md`; every chapter tick, with the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
+
+### Mistake patterns and drills
+
+`mdv --mistakes` reads every logged mistake: this PC's `00_Plan/MISTAKES.md`, the study-desk
+mistakes table, wrong answers in study-desk practice and past-paper questions that lost marks
+(all from the export). It prints:
+
+- counts by subject, by type and by source;
+- patterns: chapters with two or more mistakes (weak spots), overdue redos, a mistake that came
+  back after it was fixed, one type that leads (40% or more and ahead of the rest), one subject
+  with half the log, and words that keep coming up;
+- drills, most urgent first, one per weak spot. A drill first asks for the redos that are due,
+  then a set that fits the main type of mistake (concept: reread the notes and write the rule from
+  memory; careless: slow redo with a check after each step; time: a timed set at board pace;
+  reading: underline the ask first). It names the real notes and the chapter drill set in
+  `question_bank/drills/` (the same set study-desk Practice shows), or the question bank, of that
+  chapter, and gives the `mdv --start` line to time it. A habit drill closes the list when one
+  type leads.
+
+A mistake logged without `--chapter` gets its chapter guessed from its words (02_STATUS.md groups
+first, then note headings); the report says how many were guessed. The report never changes the
+log. With nothing logged it says so and suggests no drills. The desk page shows the first four
+drills, and the TUI Practice tab shows the patterns and drills.
+
+One right redo is not proof yet. `mdv --fix-mistake N` (or `f` on the TUI Practice tab) ticks the
+line and adds a `check again:` line due a week later; ticking that one ends it. Check-again lines
+show as drills when due but are not counted as new mistakes in the patterns.
 
 ## Study agent
 
@@ -127,6 +156,7 @@ bars. While a timer runs, the Study tab and the tab bar show a stopwatch countin
 | `g` `G` | top and bottom |
 | `1`-`5` `x` `p` `L` | Study: start a subject, stop, pomodoro, log minutes |
 | `t` / `f` `m` `c` | Plan: tick a group / Practice: fix or log a mistake, quiz |
+| `s` `o` | Practice: start the timer for a drill, open its notes |
 | `a` | open or close the AI panel |
 | `A` | the full interactive agent, then back to the TUI |
 | `?` `q` | all keys, quit |
@@ -201,6 +231,8 @@ mdv --start SUBJECT [topic] | --stop | --timer
 mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
 mdv --log SUBJECT MINUTES [topic]
 mdv --mistake SUBJECT TYPE "text" [--chapter NAME]
+mdv --mistakes [SUBJECT]
+mdv --fix-mistake N
 mdv --chapters [SUBJECT]    list chapter groups (read only)
 mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "..."   (and --untick-chapter)
 mdv --agent [--print] [--dry-run] [message]
