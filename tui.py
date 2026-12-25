@@ -77,6 +77,7 @@ HELP = [
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
                  'j/k   move the selection; g/G first and last']),
     ('AI panel', ['a   open or close the panel on any tab', 'i or Enter   type a question (Enter sends)',
+                  '   (a question without an answer stays in the input line)',
                   'K   stop the answer · N   new conversation', '[ ]   scroll the panel up and down',
                   'A   the full interactive agent, then back here']),
     ('Moving around', ['h l   previous and next tab (also arrows, Tab)', 'j k   scroll (also up and down arrows)',
@@ -748,6 +749,9 @@ def screen_text(tab, body):
     return '\n'.join([f'Tab: {tab}', ''] + [plain(r) for r in body])
 
 
+SLOW = 20  # seconds without a word before the panel says why
+
+
 class Agent:
     """pi on the local qwen4 with the study brief, run as a child process per question.
 
@@ -766,6 +770,12 @@ class Agent:
         self.backed_up = False
         self.err = []
         self.started = 0.0
+        self.asked = ''        # the question that is being answered
+        self.kept = ''         # a question that got no answer, for the input line
+        self.doing = ''        # starting, waiting (no word from Qwen yet), thinking, answering, working, retrying
+        self.since = 0.0       # when it began to wait
+        self.trouble = ''      # why the last try failed, in pi's words
+        self.again = 0.0       # when pi tries again
 
     def busy(self):
         """True until the last words of the answer are in the transcript, not only until pi exits."""
@@ -793,25 +803,25 @@ class Agent:
         return [pi, '--model', 'qwen4', '--append-system-prompt', brief,
                 '--append-system-prompt', mdv.agent_context(self.backup),
                 '--append-system-prompt', screen,
-                '-p', '--mode', 'json', '--session-dir', self.SESSION_DIR,
+                *mdv.ONE_QUESTION, '--mode', 'json', '--session-dir', self.SESSION_DIR,
                 '--session-id', self.session, '--', question]
 
     def ask(self, question, tab, body):
         if self.busy():
-            return 'Still answering. Wait, or press K to stop it.'
+            return 'Still answering, so your question waits in the input line. K stops the answer.'
+        self.asked, self.kept = question, ''
+        self.doing, self.trouble = 'starting', ''
         try:
             argv = self.argv(question, tab, body)
         except (RuntimeError, OSError, SystemExit) as e:
             self.log.append(['err', str(e)])
+            self.kept = question
             return None
         except (ValueError, KeyError, TypeError, AttributeError) as e:  # a damaged data file, as in act()
             self.log.append(['err', f'a data file is damaged ({type(e).__name__}: {e}).'])
+            self.kept = question
             return None
-        env = dict(os.environ, MDV_BIN=mdv_bin())
-        try:
-            env['PATH'] = mdv.agent_shim() + os.pathsep + env.get('PATH', '')
-        except OSError:
-            pass
+        env = mdv.agent_env(one_question=True)
         cwd = mdv.default_study()
         os.makedirs(cwd, exist_ok=True)
         os.makedirs(self.SESSION_DIR, exist_ok=True)
@@ -823,7 +833,9 @@ class Agent:
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          start_new_session=True)
         except OSError as e:
+            self.drop_empty()
             self.log.append(['err', f'could not start pi: {e}'])
+            self.kept = question
             return None
         self.started = time.time()
         errors = threading.Thread(target=self._read_err, args=(self.proc, err), daemon=True)
@@ -839,10 +851,19 @@ class Agent:
             except ValueError:
                 continue
             t = e.get('type')
+            m = e.get('message') or {}
             if t == 'message_update':
                 a = e.get('assistantMessageEvent') or {}
                 if a.get('type') == 'text_delta':
                     self.q.put((proc, 'text', a.get('delta', '')))
+            elif t == 'message_start' and m.get('role') == 'assistant' and not m.get('errorMessage'):
+                self.q.put((proc, 'word', ''))
+            elif t == 'message_end' and m.get('role') == 'assistant':
+                # pi leaves with code 0 also when Qwen was away; only this says that there is no answer
+                bad = m.get('stopReason') in ('error', 'aborted')
+                self.q.put((proc, 'end', (m.get('errorMessage') or m['stopReason']) if bad else ''))
+            elif t == 'auto_retry_start':
+                self.q.put((proc, 'retry', e.get('delayMs') or 0))
             elif t == 'tool_execution_start':
                 args = e.get('args') or {}
                 what = args.get('command') or args.get('path') or args.get('file_path') or ''
@@ -856,7 +877,7 @@ class Agent:
     def _read_err(self, proc, err):
         for raw in proc.stderr:
             line = raw.decode('utf-8', 'replace').rstrip()
-            if line and 'creating a new session' not in line:
+            if line and 'creating a new session' not in line and mdv.HARMLESS not in line:
                 err.append(line)
                 del err[:-20]
 
@@ -871,22 +892,55 @@ class Agent:
             if proc is not self.proc:
                 continue  # a stopped run: its late words belong to no conversation
             changed = True
-            if kind == 'text':
+            if kind == 'turn':
+                self.doing, self.since = 'waiting', time.time()
+            elif kind == 'word':
+                self.doing = 'thinking'
+            elif kind == 'text':
+                self.doing = 'answering'
                 if not self.log or self.log[-1][0] != 'ai':
                     self.log.append(['ai', ''])
                 self.log[-1][1] += val
             elif kind == 'tool':
-                if self.log and self.log[-1] == ['ai', '']:
-                    self.log.pop()
+                self.doing = 'working'
+                self.drop_empty()
                 self.log.append(['tool', val])
+            elif kind == 'end':
+                self.trouble = val
+            elif kind == 'retry':
+                self.doing, self.again = 'retrying', time.time() + val / 1000
+                if self.log and self.log[-1][0] == 'ai':
+                    self.log[-1][1] = ''  # half an answer; pi asks for all of it again
             elif kind == 'done':
-                if self.log and self.log[-1] == ['ai', '']:
-                    self.log.pop()
-                if val not in (0, None) and val != -signal.SIGTERM:
-                    # pi's own "Error: ..." line says what went wrong; the lines after it are doc paths
-                    said = [x for x in self.err if x.lstrip().lower().startswith('error')] or self.err[-2:]
-                    self.log.append(['err', f'pi stopped (code {val}). ' + ' / '.join(said[:2])])
-                self.proc = None
+                self.done(val)
+
+    def drop_empty(self):
+        if self.log and self.log[-1] == ['ai', '']:
+            self.log.pop()
+
+    def done(self, code):
+        """pi has ended. Without an answer the reason goes into the transcript and the question is kept."""
+        self.proc = None
+        words = bool(self.log) and self.log[-1][0] == 'ai' and bool(self.log[-1][1].strip())
+        self.drop_empty()
+        if self.trouble:
+            why = mdv.failed_words(self.trouble)
+        elif code in (-signal.SIGTERM, 128 + signal.SIGTERM, -signal.SIGKILL, 128 + signal.SIGKILL):
+            why = 'Another program stopped pi before the answer was done.'  # K does not come here
+        elif code:
+            # pi's own "Error: ..." line says what went wrong; the lines after it are doc paths
+            said = [x for x in self.err if x.lstrip().lower().startswith('error')] or self.err[-2:]
+            why = f'pi stopped (code {code}). ' + ' / '.join(said[:2])
+        elif not words:
+            why = 'Qwen ended without an answer.'
+        else:
+            return
+        asked = max(i for i, (kind, _) in enumerate(self.log) if kind == 'you')
+        if any(kind == 'tool' for kind, _ in self.log[asked:]):  # asked twice, it could log the same minutes twice
+            why += ' What it ran above is done, so ask it to go on, not the same question again.'
+        else:
+            self.kept = self.asked
+        self.log.append(['err', why])
 
     def stop(self):
         if self.busy():
@@ -895,12 +949,34 @@ class Agent:
             except OSError:
                 pass
             self.proc = None
-            if self.log and self.log[-1] == ['ai', '']:
+            if self.log and self.log[-1] == ['ai', '']:  # stopped before the first word
                 self.log.pop()
+                self.kept = self.asked
             self.log.append(['info', 'Stopped.'])
+
+    def note(self):
+        """The line under the transcript while there is nothing to read yet: what the wait is for."""
+        if not self.busy():
+            return ''
+        if self.doing == 'starting':
+            return 'pi is still starting: this PC is very busy.' if time.time() - self.started >= SLOW else ''
+        waited = int(time.time() - self.since)
+        if self.doing == 'retrying' or (self.doing == 'waiting' and self.trouble and waited < 5):
+            left = max(0, int(self.again - time.time() + 0.9))
+            return f'{mdv.failed_words(self.trouble)} Trying again ' + (f'in {left} s.' if left else 'now.')
+        if self.doing == 'waiting' and waited >= SLOW:
+            return mdv.waiting_words(waited) + ' Your question keeps its place in the line. K stops it.'
+        return ''
 
 
 AGENT = Agent()
+
+
+def offer_again(state):
+    """A question that got no answer goes back into the input line, so it is never typed twice."""
+    if AGENT.kept and not state['input'] and not state['typing']:
+        state['input'], AGENT.kept = AGENT.kept, ''
+
 
 PANEL_FOOT_TYPING = 'Enter send · Esc stop typing · Ctrl-U clear · up/down scroll the tab'
 PANEL_FOOT = ('i ask · a close · K stop answer · N new chat · A full agent · [/] scroll panel'
@@ -914,6 +990,8 @@ def panel_lines(width):
         label = {'you': 'You: ', 'ai': '', 'tool': '  ran ', 'err': 'Error: ', 'info': ''}[kind]
         if kind == 'ai':
             text = text.strip('\n')
+            if not text:
+                continue
         paras = (label + text).split('\n') if text or label else ['']
         for p in paras:
             indent = '  ' if kind == 'tool' and width > 2 else ''
@@ -995,7 +1073,7 @@ def loop(stdscr):
         w = max(1, w - 3)
         busy = AGENT.busy()
         dots = '.' * (int(time.time() * 2) % 4)
-        status = (f'thinking {int(time.time() - AGENT.started)}s{dots}' if busy else 'ready')
+        status = (f'{AGENT.doing} {int(time.time() - AGENT.started)}s{dots}' if busy else 'ready')
         put(stdscr, 1, x, [(' AI ', 'ptitle'), ('  qwen4 study agent  ', 'you'),
                            (status, 'you' if busy else 'pdim')], w)
         put(stdscr, 2, x, [('sees: ' + TABS[state['tab']] + ' tab, study folder', 'pdim')], w)
@@ -1005,6 +1083,10 @@ def loop(stdscr):
             lines = [(t, 'info') for t in textwrap.wrap(
                 'Ask about what is on the screen: what to study next, a doubt in a chapter, or '
                 'to time or log a session. The agent sees this tab and the study folder.', w)]
+        note = AGENT.note()
+        if not busy and state['input'] and not state['typing']:
+            note = 'Your question is kept: Enter opens it, Enter again sends it.'
+        lines += [(t, 'info') for t in textwrap.wrap(note, w)]
         room = max(1, bottom - top + 1)
         state['pscroll'] = max(0, min(state['pscroll'], max(0, len(lines) - room)))
         end = len(lines) - state['pscroll']
@@ -1017,9 +1099,9 @@ def loop(stdscr):
             shown = tail_cells('> ' + state['input'], w - 1)
             put(stdscr, h - 2, x, [(shown, 'sel')], w, fill='sel')
             return (h - 2, x + cells(shown))
-        hint = 'answering... (K stops)' if busy else 'i or Enter to ask a question'
-        if busy and time.time() - AGENT.started > 60 and AGENT.log and AGENT.log[-1] == ['ai', '']:
-            hint = 'no words yet: the local model may be busy with other work. K stops.'
+        hint = f'{AGENT.doing}... (K stops)' if busy else 'i or Enter to ask a question'
+        if state['input']:
+            hint = 'kept: ' + state['input']
         put(stdscr, h - 2, x, [(hint, 'pdim')], w)
         return None
 
@@ -1167,11 +1249,14 @@ def loop(stdscr):
         k = read_key(stdscr)
         if k is None:  # a tick: redraw when the answer grew or a second passed
             sec = int(time.time())
-            if AGENT.drain() or sec != last_sec or AGENT.busy():
+            news = AGENT.drain()
+            offer_again(state)
+            if news or sec != last_sec or AGENT.busy():
                 last_sec = sec
                 body = draw()
             continue
         AGENT.drain()
+        offer_again(state)
         n = len(body)
         if k == curses.KEY_RESIZE:
             body = draw(); continue
@@ -1183,11 +1268,12 @@ def loop(stdscr):
                 state['typing'] = False
             elif k in (10, 13, curses.KEY_ENTER):
                 q = state['input'].strip()
-                state['input'] = ''
                 state['typing'] = False
                 if q:
                     state['pscroll'] = 0
                     state['msg'] = AGENT.ask(q, TABS[state['tab']], body) or ''
+                if not state['msg']:  # when it is refused, the words stay in the line
+                    state['input'] = ''
             elif k in (127, 8, curses.KEY_BACKSPACE):
                 state['input'] = state['input'][:-1]
             elif k == 21:  # Ctrl-U clears the line
@@ -1216,9 +1302,9 @@ def loop(stdscr):
             if k in (ord('i'), 10, 13, curses.KEY_ENTER):
                 state['typing'] = True; body = draw(); continue
             if k == ord('K'):
-                AGENT.stop(); body = draw(); continue
+                AGENT.stop(); offer_again(state); body = draw(); continue
             if k == ord('N'):
-                AGENT.new_chat(); body = draw(); continue
+                AGENT.new_chat(); offer_again(state); body = draw(); continue
             if k == ord('['):
                 state['pscroll'] += 5; body = draw(); continue
             if k == ord(']'):

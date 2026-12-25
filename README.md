@@ -143,6 +143,13 @@ Before each session every `00_Plan/*.md` file is copied to
 
 `MDV_PI` picks the pi program (default `~/.local/bin/pi`, then `pi` on PATH).
 
+Qwen answers one chat at a time, so a question can stand in line for minutes. The agent waits up to
+an hour. With `--print` a line on stderr says every minute that it still waits, and says why when no
+answer comes. A time limit around it (`timeout 120 mdv --agent --print ...`) ends the wait, which is
+no fault of pi or its add-ons. The agent always uses its own pi settings (`~/.pi/agent`), also when
+it is started from inside another pi chat such as the orch home page. With `--print` and in the panel
+of `mdv --tui` it asks back in its answer, because pi's question form needs pi's own screen.
+
 ## Terminal study desk (`mdv --tui`)
 
 Six tabs, the same screens as the study-desk website: Study, Plan, Board, History, Practice and
@@ -171,6 +178,13 @@ question after pressing `i` (or Enter) and send it with Enter. The answer stream
 runs show as `ran bash: ...`. Follow-ups stay in one conversation (kept in
 `~/.local/share/mdv-studio/tui-sessions`, apart from `mdv --agent` chats). `K` stops an answer,
 `N` starts a new conversation, `[` and `]` scroll the panel.
+
+After 20 seconds without a word the panel says that Qwen is busy, and with which chat when that is
+known. It keeps waiting; your question keeps its place in the line. When Qwen is away (its engine is
+paused, or the gateway is off) or an answer breaks off, the panel shows the reason and puts your
+question back in the input line: Enter opens it, Enter again sends it. A question you send while
+another answer is running also stays there. When the agent had already run a command for the question,
+the panel tells you to ask it to go on instead, so that nothing is logged twice.
 
 ## Study folder mode
 
@@ -255,7 +269,8 @@ python3 -m unittest
 ```
 
 These cover rendering, links, the quiz, ticking checkboxes and live updates. They use
-temporary folders only, never your notes or your flashcard progress. The neovim side
+temporary folders only, never your notes or your flashcard progress. `test_agent.py` runs the real pi
+against a small stand-in for the model, so it never asks Qwen. The neovim side
 (folds, keymaps, AI panel) is checked by hand.
 
 ## Repo layout
