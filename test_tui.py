@@ -94,6 +94,24 @@ class Tui(unittest.TestCase):
         self.tui.CACHE['notes_at'] = 0  # two seconds later
         self.assertEqual(len(self.tui.data()[1]), 1)
 
+    def test_a_new_mock_shows_on_board_and_history(self):
+        t, at = self.tui, self.tui.mdv.now()
+        self.assertIn('No test or mock marks recorded yet', self.text(t.board_rows(t.data()[0], at)))
+        self.write('00_Plan/MOCK_LOG.md', ''.join(f'- 2026-12-{d} | Economics | Test {d} | {d}/40\n' for d in range(11, 18)))
+        D = t.data()[0]  # the new file is noticed without a restart
+        board, history = self.text(t.board_rows(D, at)), self.text(t.history_rows(D, at))
+        self.assertLess(board.index('17/40'), board.index('13/40'))
+        self.assertNotIn('12/40', board)
+        self.assertIn('2 older on the History tab', board)
+        self.assertLess(history.index('17/40 (42%)  Test 17'), history.index('11/40'))
+        self.write('00_Plan/07_COMPLETION_PLAN.md', '| Subject | Finish by | Exam |\n|---|---|---|\n| Accountancy | 4 Jan | 23 Feb |\n')
+        self.timer(None, [{'day': '2026-12-24', 'subject': 'eco', 'minutes': 30}])
+        D = t.data()[0]
+        self.assertIn('Weeks to the last exam', self.text(t.board_rows(D, at)))
+        self.assertIn('17/40', self.text(t.board_rows(D, at)))
+        self.assertIn('Total over these 1 days', self.text(t.history_rows(D, at)))
+        self.assertIn('11/40', self.text(t.history_rows(D, at)))
+
     def test_a_damaged_running_timer_is_no_timer(self):
         for run in ({'subject': 'eco'}, {'subject': 'eco', 'start': 'x'}, {'start': '2026-12-25T10:00:00'}, 'x', None):
             self.assertIsNone(self.tui.running_block({'timer': {'running': run}}), run)

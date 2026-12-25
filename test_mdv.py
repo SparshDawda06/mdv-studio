@@ -429,6 +429,66 @@ class Desk(unittest.TestCase):
         self.assertIn('Redo 1 logged mistake', later)
         self.assertIn('must be one of', self.mdv('--mistake', 'accounts', 'silly', 'x').stderr)
 
+    def test_mock_log_records_and_the_desk_lists_newest_first(self):
+        self.assertIn('No test or mock marks recorded yet', self.mdv('--desk', '--print').stdout)
+        r = self.mdv('--mock', 'acc', '2026-12-18', 'Book 2 | companies', '31.5/40', '--minutes', '90')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Added to', r.stdout)
+        for args in (('bst', '2026-12-23', 'Full syllabus', '52/80'), ('eco', '2026-12-16', 'Macro', '0/40'),
+                     ('maths', '2026-12-23', 'Unit', 'test', '20/20')):  # a title without quotes
+            r = self.mdv('--mock', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.read('00_Plan/MOCK_LOG.md')
+        self.assertTrue(text.startswith('# Mock log\n'))
+        self.assertEqual(text.count('# Mock log'), 1)
+        self.assertEqual([ln for ln in text.split('\n') if ln.startswith('- ')], [
+            '- 2026-12-18 | Accountancy | Book 2 / companies | 31.5/40 | 90 min',
+            '- 2026-12-23 | Business Studies | Full syllabus | 52/80',
+            '- 2026-12-16 | Economics | Macro | 0/40',
+            '- 2026-12-23 | Applied Maths | Unit test | 20/20'])
+        out = self.mdv('--desk', '--print').stdout.split('Recorded mocks', 1)[1].split('Commands', 1)[0]
+        found = [out.index(x) for x in ('Unit test: 20/20 (100%)', 'Full syllabus: 52/80 (65%)',
+                                        'companies: 31.5/40 (79%), 1 h 30 min', 'Macro: 0/40 (0%)')]
+        self.assertEqual(found, sorted(found))
+
+    def test_mock_refuses_bad_input_and_writes_nothing(self):
+        good = ['accounts', '2026-12-18', 'MOCK_01', '62/80']
+        for i, bad, why in ((0, 'physics', 'unknown subject'), (0, 'other', 'unknown subject'),
+                            (1, '18-12-2026', 'YYYY-MM-DD'), (1, '20261218', 'YYYY-MM-DD'),
+                            (1, '2026-02-30', 'YYYY-MM-DD'), (1, '2026-12-26', 'in the future'),
+                            (2, '  ', 'which test or mock'), (3, '62', 'must look like 62/80'),
+                            (3, '-1/80', 'must look like'), (3, 'nan/80', 'must look like'),
+                            (3, '81/80', 'up to the maximum'), (3, '0/0', 'up to the maximum')):
+            r = self.mdv('--mock', *good[:i], bad, *good[i + 1:])
+            self.assertEqual(r.returncode, 1, (bad, r.stdout))
+            self.assertIn(why, r.stderr)
+            self.assertNotIn('Traceback', r.stderr)
+        for minutes in (['0'], ['abc'], ['nan'], ['inf'], []):
+            r = self.mdv('--mock', *good, '--minutes', *minutes)
+            self.assertEqual(r.returncode, 1, minutes)
+            self.assertIn('--minutes must be', r.stderr)
+        self.assertIn('usage: mdv --mock', self.mdv('--mock', *good[:3]).stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.study, '00_Plan', 'MOCK_LOG.md')))
+
+    def test_mocks_join_the_website_ones_and_skip_odd_lines(self):
+        path = '09_Study_Desk_Data/study_desk_export.json'
+        data = json.loads(self.read(path))
+        row = {'date': '2026-12-18', 'subject': 'accounts', 'title': 'Book 2 test', 'marks': 30, 'max_marks': 40}
+        data['tables']['mock_score'] = {'rows': [row, dict(row, date='2026-12-20', title='From the website'),
+                                                 dict(row, title='No mark', marks=None)]}
+        self.write(path, json.dumps(data))
+        self.write('00_Plan/MOCK_LOG.md', '# Mock log\n\nmy own note\n- 2026-12-19 | Economics | Zero | 1/0\n'
+                                          '- 2026-12-18 | Accountancy | Book 2 | 30/40')  # no last newline
+        self.assertEqual(self.mdv('--mock', 'eco', '2026-12-21', 'Macro', '9/10').returncode, 0)
+        text = self.read('00_Plan/MOCK_LOG.md')
+        self.assertIn('my own note\n', text)
+        self.assertIn('| 30/40\n- 2026-12-21 | Economics | Macro | 9/10\n', text)
+        out = self.mdv('--desk', '--print').stdout.split('Recorded mocks', 1)[1].split('Commands', 1)[0]
+        self.assertLess(out.index('Macro'), out.index('From the website'))
+        self.assertEqual(out.count('30/40'), 2)  # the mark that is in both places shows once
+        self.assertNotIn('Zero', out)
+        self.assertNotIn('No mark', out)
+
     def test_mistakes_report_says_so_when_nothing_is_logged(self):
         r = self.mdv('--mistakes')
         self.assertEqual(r.returncode, 0, r.stderr)

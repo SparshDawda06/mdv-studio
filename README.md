@@ -73,7 +73,8 @@ The desk is one page built from `~/study`:
   unticked group in `00_Plan/02_STATUS.md`, today's study-desk plan if there is one, and drills
   (flashcards due, mistakes due for a redo, papers in the next 14 days).
 - **Progress per subject:** groups ticked, finish-by date, days left, hours timed.
-- **Time by subject, the last 7 days, mistakes and mocks.**
+- **Time by subject, the last 7 days, mistakes.**
+- **Recorded mocks:** test and mock marks, newest first, from `mdv --mock` and from the website.
 
 Website numbers come from the study-desk export in `09_Study_Desk_Data/study_desk_export.json`.
 When the export is more than a day old, or the last session in it is old, the page says so and
@@ -89,6 +90,7 @@ shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
 | Log a mistake (redo in 3 days) | `mdv --mistake accounts concept "what went wrong" --chapter Goodwill` |
 | See mistake patterns and drills | `mdv --mistakes` (or `mdv --mistakes accounts`) |
 | A redo came out right | `mdv --fix-mistake 2` (number from the open list; adds a check a week later) |
+| Record a test or mock mark | `mdv --mock accounts 2026-12-18 "Book 2 test" 31/40 --minutes 90` |
 | List chapter groups and numbers | `mdv --chapters accounts` |
 | Tick a finished chapter group | `mdv --tick-chapter accounts 2 --said "I finished Goodwill"` |
 
@@ -96,7 +98,8 @@ Subjects: `accounts`, `maths`, `english`, `eco`, `bst` (and `other` for time). M
 `concept`, `careless`, `time`, `reading`. Time on this PC is kept in
 `09_Study_Desk_Data/mdv_timer.json`. Stopping a timer that ran more than 4 hours prints a warning,
 in case it was left running; the full time is still logged. Mistakes are in
-`00_Plan/MISTAKES.md`; every chapter tick, with the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
+`00_Plan/MISTAKES.md`; test and mock marks in `00_Plan/MOCK_LOG.md` (also on the TUI Board and
+History tabs); every chapter tick, with the words that asked for it, in `00_Plan/TICK_LOG.md`. A tick changes only that one checkbox.
 
 ### Mistake patterns and drills
 
@@ -247,6 +250,7 @@ mdv --log SUBJECT MINUTES [topic]
 mdv --mistake SUBJECT TYPE "text" [--chapter NAME]
 mdv --mistakes [SUBJECT]
 mdv --fix-mistake N
+mdv --mock SUBJECT YYYY-MM-DD "title" MARKS/MAX [--minutes N]
 mdv --chapters [SUBJECT]    list chapter groups (read only)
 mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "..."   (and --untick-chapter)
 mdv --agent [--print] [--dry-run] [message]

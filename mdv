@@ -15,6 +15,7 @@
     mdv --mistake SUBJ TYPE TEXT   add a line to 00_Plan/MISTAKES.md (redo in 3 days)
     mdv --mistakes [SUBJ]          patterns in the logged mistakes and the drills they call for
     mdv --fix-mistake N            tick open mistake N as redone right; a first fix adds a check a week later
+    mdv --mock SUBJ DATE TITLE MARKS/MAX   record a test or mock mark in 00_Plan/MOCK_LOG.md (--minutes N)
     mdv --chapters [SUBJ]   list the chapter groups in 02_STATUS.md with their numbers
     mdv --tick-chapter SUBJ N --said "..."   tick one group in 02_STATUS.md (Sparsh's word only)
     mdv --agent [message]   the study agent (pi on local qwen4) that can run all of the above
@@ -720,6 +721,7 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --log SUBJECT MINUTES [topic]
        mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]
        mdv --mistakes [SUBJECT] | --fix-mistake N
+       mdv --mock SUBJECT YYYY-MM-DD "title" MARKS/MAX [--minutes N]
        mdv --chapters [SUBJECT]
        mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"
        mdv --agent [--print] [--dry-run] [message]
@@ -727,7 +729,7 @@ USAGE = """usage: mdv FILE.md | DIR
 
 
 VALUE_FLAGS = {'--new': '20', '--work': '50', '--break': '10', '--rounds': '4',
-               '--chapter': '', '--said': ''}
+               '--chapter': '', '--said': '', '--minutes': ''}
 
 
 def parse_args(argv):
@@ -755,7 +757,7 @@ def minutes_arg(text, what):
         v = float(text)
     except ValueError:
         sys.exit(f'mdv: {what} must be a number, not {text!r}')
-    if v <= 0:
+    if not 0 < v < float('inf'):  # 'nan' and 'inf' are floats too
         sys.exit(f'mdv: {what} must be more than 0')
     return v
 
@@ -823,6 +825,10 @@ def completion_path():
 
 def mistakes_path():
     return os.path.join(plan_dir(), 'MISTAKES.md')
+
+
+def mock_log_path():
+    return os.path.join(plan_dir(), 'MOCK_LOG.md')
 
 
 def tick_log_path():
@@ -1473,6 +1479,94 @@ def fix_mistake(n):
     print(f'Fixed: {m["text"]}\nCheck again on {line.rsplit("redo ", 1)[1]} (added to MISTAKES.md).')
 
 
+# ---------------------------------------------------------------- study desk: recorded tests and mocks
+
+MOCK_LINE = re.compile(r'^- (\d{4}-\d{2}-\d{2}) \| ([^|]+) \| ([^|]*) \| (\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)'
+                       r'(?: \| (\d+(?:\.\d+)?) min)?\s*$')
+
+
+def short_number(v):
+    """62.0 -> '62', 62.5 -> '62.5'."""
+    return f'{v:.2f}'.rstrip('0').rstrip('.')
+
+
+def read_mocks():
+    """MOCK_LOG.md in file order, with the field names of the study-desk mock_score table."""
+    out = []
+    try:
+        text = read_text(mock_log_path())
+    except OSError:
+        return out
+    for ln in text.split('\n'):
+        m = MOCK_LINE.match(ln)
+        if m and float(m.group(5)) > 0:
+            out.append({'date': m.group(1), 'subject': _subject_of(m.group(2)), 'title': m.group(3).strip(),
+                        'marks': float(m.group(4)), 'max_marks': float(m.group(5)),
+                        'minutes': float(m.group(6)) if m.group(6) else None})
+    return out
+
+
+def add_mock(subject, date, title, marks, minutes=None):
+    """Append one test or mock mark to MOCK_LOG.md. Refuses anything that cannot be right."""
+    try:
+        if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', date):
+            raise ValueError
+        day = datetime.date.fromisoformat(date)
+    except ValueError:
+        sys.exit(f'mdv: the date must be a real day as YYYY-MM-DD, not {date!r}')
+    if day > today():
+        sys.exit(f'mdv: {date} is in the future. Record a mock after you sat it.')
+    title = ' '.join(title.split()).replace('|', '/')
+    if not title:
+        sys.exit('mdv: say which test or mock it was')
+    m = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)', marks.strip())
+    if not m:
+        sys.exit(f'mdv: the marks must look like 62/80, not {marks!r}')
+    got, most = float(m.group(1)), float(m.group(2))
+    if most <= 0 or got > most:
+        sys.exit(f'mdv: the marks must be from 0 up to the maximum, not {marks!r}')
+    path = mock_log_path()
+    if os.path.exists(path):
+        body = read_text(path)
+    else:
+        body = ('# Mock log\n\n'
+                'One line per test or mock: date | subject | title | marks/max | minutes (if known).\n'
+                'Add one with mdv --mock SUBJECT YYYY-MM-DD "title" MARKS/MAX [--minutes N].\n\n')
+    line = f'- {date} | {desk_name(subject)} | {title} | {short_number(got)}/{short_number(most)}'
+    if minutes:
+        line += f' | {short_number(minutes)} min'
+    if not body.endswith('\n'):
+        body += '\n'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic(path, body + line + '\n')
+    refresh_desk_quietly()
+    print(f'Added to {path}:\n{line}')
+
+
+def recorded_mocks(D):
+    """Marks from MOCK_LOG.md and the study-desk mock table, newest first. A mark that is in
+    both (same day, subject, marks and maximum) is listed once."""
+    rows = list(D['mocks'])
+    seen = {(m['date'], m['subject'], m['marks'], m['max_marks']) for m in rows}
+    for r in (D['export'] or {}).get('tables', {}).get('mock_score', {}).get('rows', []):
+        try:
+            m = {'date': str(r.get('date') or ''), 'subject': r.get('subject') or 'other',
+                 'title': ' '.join(str(r.get('title') or '').split()), 'marks': float(r['marks']),
+                 'max_marks': float(r['max_marks']), 'minutes': float(r['minutes']) if r.get('minutes') else None}
+        except (KeyError, TypeError, ValueError):
+            continue
+        if m['max_marks'] > 0 and (m['date'], m['subject'], m['marks'], m['max_marks']) not in seen:
+            rows.append(m)
+    # on one day the line added last comes first
+    return [m for _, m in sorted(enumerate(rows), key=lambda x: (x[1]['date'], x[0]), reverse=True)]
+
+
+def mock_mark(m):
+    """'62/80 (78%)', and the time taken when it is known."""
+    return (f'{short_number(m["marks"])}/{short_number(m["max_marks"])} ({100 * m["marks"] / m["max_marks"]:.0f}%)'
+            + (f', {hm(m["minutes"])}' if m['minutes'] else ''))
+
+
 # ---------------------------------------------------------------- study desk: mistake patterns and drills
 
 SUBJECT_DIRS = {'accounts': '01_Accountancy', 'bst': '02_Business_Studies', 'eco': '03_Economics',
@@ -1880,7 +1974,7 @@ def desk_data():
     return {'path': path, 'export': data, 'error': error,
             'mtime': os.path.getmtime(path) if os.path.exists(path) else None,
             'status': read_status(), 'plan': read_completion(), 'timer': load_timer(),
-            'mistakes': read_mistakes()}
+            'mistakes': read_mistakes(), 'mocks': read_mocks()}
 
 
 def export_minutes(tabs):
@@ -2137,11 +2231,10 @@ def desk_markdown():
             L.append(f'| {desk_name(r.get("subject"))} | {r.get("idx", "")} | {r.get("done_local", "")} |')
         L.append('')
 
-    # ---- mistakes and mocks
+    # ---- mistakes
     open_mis = [m for m in D['mistakes'] if not m['fixed']]
     web_mis = tabs.get('mistakes', {}).get('rows', [])
-    mocks = tabs.get('mock_score', {}).get('rows', [])
-    L += ['## Mistakes and mocks', '']
+    L += ['## Mistakes', '']
     if open_mis:
         L.append(f'{len(open_mis)} open in [MISTAKES.md](<{mistakes_path()}>), {len(due_mis)} due for a redo today.')
         L.append('')
@@ -2161,8 +2254,16 @@ def desk_markdown():
     for r in web_mis[:10]:
         text = ' '.join((r.get('text') or '').split())
         L.append(f'- study-desk: {desk_name(r.get("subject"))} - {r.get("chapter", "")}: {text[:80]} ({r.get("status", "")})')
-    for r in mocks[:10]:
-        L.append(f'- Mock {r.get("date", "")} {desk_name(r.get("subject"))} - {r.get("title", "")}: {r.get("marks")}/{r.get("max_marks")}')
+    L.append('')
+
+    mocks = recorded_mocks(D)
+    L += ['## Recorded mocks', '']
+    for m in mocks[:10]:
+        L.append(f'- {m["date"]} **{desk_name(m["subject"])}** - {m["title"][:80]}: {mock_mark(m)}')
+    if len(mocks) > 10:
+        L += ['', f'{len(mocks) - 10} older ones are not shown.']
+    if not mocks:
+        L.append('No test or mock marks recorded yet. Add one with `mdv --mock SUBJECT YYYY-MM-DD "title" MARKS/MAX`.')
     L.append('')
 
     L += ['## Commands', '',
@@ -2173,6 +2274,7 @@ def desk_markdown():
           '| Log time you did not time | `mdv --log eco 40 Money and banking` |',
           '| What is running, time today | `mdv --timer` |',
           '| Log a mistake | `mdv --mistake accounts concept "goodwill: used average not super profit"` |',
+          f'| Record a test or mock mark | `mdv --mock accounts {tstr} "MOCK_01" 62/80 --minutes 180` |',
           '| Talk to the study agent | `mdv --agent` (or Space s in this page) |',
           f'| Refresh study-desk numbers | `python3 {export_tool()}` |', '',
           '---', '', f'*Website numbers come from `{D["path"]}`. Time on this PC is in `{timer_path()}`.*']
@@ -2194,7 +2296,8 @@ def write_desk():
 
 
 def desk_inputs():
-    paths = [desk_export_path(), status_path(), completion_path(), mistakes_path(), timer_path(), srs_path()]
+    paths = [desk_export_path(), status_path(), completion_path(), mistakes_path(), mock_log_path(),
+             timer_path(), srs_path()]
     sig = []
     for p in paths:
         try:
@@ -2612,6 +2715,12 @@ def main():
                      f'       TYPE is one of: {", ".join(MISTAKE_TYPES)}')
         return add_mistake(subject_key(pos[0], allow_other=False), pos[1].lower(), ' '.join(pos[2:]),
                            vals.get('chapter', ''))
+
+    if '--mock' in flags:
+        if len(pos) < 4:
+            sys.exit('usage: mdv --mock SUBJECT YYYY-MM-DD "title" MARKS/MAX [--minutes N]')
+        return add_mock(subject_key(pos[0], allow_other=False), pos[1], ' '.join(pos[2:-1]), pos[-1],
+                        minutes_arg(vals['minutes'], '--minutes') if 'minutes' in vals else None)
 
     if '--fix-mistake' in flags:
         if len(pos) != 1:

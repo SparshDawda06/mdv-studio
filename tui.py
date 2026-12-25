@@ -70,7 +70,8 @@ HELP = [
                'p   pomodoro blocks (asks which subject)', 'L   log minutes studied away from the PC']),
     ('Plan', ['t   tick a group: subject, number, your own words',
               '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
-    ('Board and History', ['   read only: exam countdown, pace per subject, weeks', '   to the last exam, papers; the last 7 days']),
+    ('Board and History', ['   read only: exam countdown, pace per subject, weeks', '   to the last exam, papers; the last 7 days',
+                           '   recorded mocks (add one with mdv --mock)']),
     ('Practice', ['f   fix the mistake you name (adds a check a week later)', 'm   log a new mistake',
                   's   start the timer for a drill · o   open its notes',
                   'c   the flashcard quiz (comes back here after)']),
@@ -478,12 +479,26 @@ def timeline_rows(B, t):
     return out
 
 
+def mock_rows(D, most=None):
+    """The recorded test and mock marks, newest first (Board shows a few, History all)."""
+    mocks = mdv.recorded_mocks(D)
+    L = ['', head('Recorded mocks', 'newest first; mdv --mock adds one'), '']
+    if not mocks:
+        return L + [[('  No test or mock marks recorded yet.', 'dim')]]
+    for m in mocks[:most]:
+        L.append([(f'  {m["date"]}  ', 'dim'), (f'{mdv.desk_name(m["subject"]):<18}', 'acc'),
+                  (mdv.mock_mark(m), 'h'), (f'  {clean(m["title"])[:60]}', '')])
+    if most and len(mocks) > most:
+        L.append([(f'  {len(mocks) - most} older on the History tab', 'dim')])
+    return L
+
+
 def board_rows(D, at):
     t = at.date()
     B = mdv.board(D, t)
     L = [head('Board', 'board exam countdown, pace and papers'), '']
     if not B['by_exam']:
-        return L + [[('No exam dates found: add an Exam column to 07_COMPLETION_PLAN.md.', 'due')]]
+        return L + [[('No exam dates found: add an Exam column to 07_COMPLETION_PLAN.md.', 'due')]] + mock_rows(D, 5)
     for w in B['warnings']:
         L.append([(' ! ', 'key'), ('  ' + w, 'due')])
     if B['warnings']:
@@ -537,7 +552,7 @@ def board_rows(D, at):
             L.append([(f'  {short_day(p["date"])}  ', days_style(d, 3)), (f'{days_text(d):<9}', days_style(d, 3)),
                       (f'{mdv.desk_name(p["subject"])}: ', 'acc'),
                       (clean(p['paper'].split(', then')[0])[:60], '')])
-    return L
+    return L + mock_rows(D, 5)
 
 
 def history_rows(D, at):
@@ -557,7 +572,7 @@ def history_rows(D, at):
     days = sorted(d for d in per_day if d)[-7:]
     if not days:
         L.append([('No study days recorded yet.', 'dim')])
-        return L
+        return L + mock_rows(D)
     most = max(sum(per_day[d].values()) for d in days) or 1
     for day in days:
         mins = per_day[day]
@@ -572,7 +587,7 @@ def history_rows(D, at):
                (f' ({week / 60:.1f} hours)', 'dim')]]
     if live:
         L.append([(f'Today includes the running {mdv.desk_name(run["subject"])} timer ({mdv.hm(live)} so far).', 'dim')])
-    return L
+    return L + mock_rows(D)
 
 
 def practice_rows(D, cards, srs, at):
