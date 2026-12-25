@@ -7,6 +7,7 @@
     mdv --quiz [PATH...]    flashcard quiz from `? Q :: A` lines (--new N caps new cards)
     mdv --due [PATH...]     how many flashcards are due / new / weak
     mdv --desk              study desk: today, progress per subject, timer, exams, cards
+    mdv --board             board exam countdown: days left, pace per subject, gaps, next papers
     mdv --tui               the study desk in the terminal: Study, Plan, Board, History, Practice, Library
     mdv --start SUBJ [topic]  start the study stopwatch (--stop ends and logs it, --timer shows it)
     mdv --pomo SUBJ [topic] pomodoro blocks with breaks (--work 50 --break 10 --rounds 4)
@@ -918,31 +919,50 @@ def read_status():
 
 def read_completion():
     """07_COMPLETION_PLAN.md -> finish dates, the study windows and the paper dates."""
-    res = {'finish': {}, 'safe': {}, 'windows': [], 'papers': []}
+    res = {'finish': {}, 'safe': {}, 'exam': {}, 'hours': {}, 'groups': {}, 'windows': [],
+           'papers': [], 'daily_hours': 3, 'written': None}
     try:
         text = read_text(completion_path())
     except OSError:
         return res
+    # Dates without a year are read against the day the plan was written, so '23 Feb' stays
+    # 23 Feb 2027 all season long (nearest-to-today would flip years in late summer).
+    w = re.search(r'Written\s+(\d{1,2}\s+[A-Za-z]{3}[a-z]*\s+\d{4})', text)
+    written = day_month(w.group(1)) if w else None
+    res['written'] = written
+    ref = written + datetime.timedelta(days=60) if written else None  # mid-season
+    m = re.search(r'assume\s+(\d+(?:\.\d+)?)\s+hours?\s+of\s+study\s+a\s+day', text)
+    if m:
+        res['daily_hours'] = float(m.group(1))
+    num = (lambda c: (lambda x: float(x.group()) if x else None)(re.search(r'\d+(?:\.\d+)?', c or '')))
     for heading, head, rows in md_tables(text):
         low = [h.lower() for h in head]
         if 'finish by' in low:
             fi = low.index('finish by')
             si = next((i for i, h in enumerate(low) if 'safe' in h), None)
+            ei = low.index('exam') if 'exam' in low else None  # not 'time before exam'
+            hi = low.index('hours') if 'hours' in low else None
+            gi = low.index('groups left') if 'groups left' in low else None
             for r in rows:
                 key = subject_in(r[0]) if r else None
-                if key and fi < len(r):
-                    res['finish'][key] = day_month(r[fi])
-                    if si is not None and si < len(r):
-                        res['safe'][key] = day_month(r[si])
+                if not key or fi >= len(r):
+                    continue
+                res['finish'][key] = day_month(r[fi], ref=ref)
+                for idx, slot in ((si, 'safe'), (ei, 'exam')):
+                    if idx is not None and idx < len(r) and day_month(r[idx], ref=ref):
+                        res[slot][key] = day_month(r[idx], ref=ref)
+                for idx, slot in ((hi, 'hours'), (gi, 'groups')):
+                    if idx is not None and idx < len(r) and num(r[idx]) is not None:
+                        res[slot][key] = num(r[idx])
         elif low[:2] == ['dates', 'main work']:
             for r in rows:
                 r = r + [''] * 3
                 first = r[0]
                 if first.lower().startswith('from'):
-                    start, end = day_month(first), None
+                    start, end = day_month(first, ref=ref), None
                 else:
                     parts = re.split(r'\bto\b', first)
-                    end = day_month(parts[-1])
+                    end = day_month(parts[-1], ref=ref)
                     num = re.search(r'\d{1,2}', parts[0])
                     if re.search(r'[A-Za-z]{3}', parts[0]):
                         start = day_month(parts[0], ref=end)
@@ -955,7 +975,7 @@ def read_completion():
         elif low[:3] == ['date', 'subject', 'paper']:
             for r in rows:
                 r = r + [''] * 3
-                res['papers'].append({'date': day_month(r[0]), 'subject': subject_in(r[1]),
+                res['papers'].append({'date': day_month(r[0], ref=ref), 'subject': subject_in(r[1]),
                                       'label': r[0], 'paper': r[2]})
     return res
 
@@ -977,6 +997,116 @@ def current_window(windows, d=None):
         if w['start'] and w['start'] <= d and (w['end'] is None or d <= w['end']):
             return w
     return None
+
+
+def plural(n, word):
+    return f'{n} {word}' + ('' if n == 1 else 's')
+
+
+def nice_day(d, t=None):
+    """date -> 'Tue 23 Feb', with the year when it is not this year's."""
+    if not d:
+        return '-'
+    t = t or today()
+    return f'{d:%a} {d.day} {d:%b}' + (f' {d.year}' if d.year != t.year else '')
+
+
+def weeks_days(n):
+    """60 -> '8 weeks 4 days'."""
+    w, d = divmod(max(0, n), 7)
+    parts = ([f'{w} week{"s" if w != 1 else ""}'] if w else []) + ([f'{d} day{"s" if d != 1 else ""}'] if d or not w else [])
+    return ' '.join(parts)
+
+
+def exam_left_text(days):
+    """Days to an exam in words: 'today', 'tomorrow', '60 days left', 'over'."""
+    if days is None:
+        return ''
+    return 'over' if days < 0 else 'today' if days == 0 else 'tomorrow' if days == 1 else f'{days} days left'
+
+
+def board(D, t=None):
+    """The board countdown, worked out once for the dashboard and the TUI Board tab.
+
+    Exam dates come from the Exam column of 07_COMPLETION_PLAN.md; the study-desk export is
+    only a fallback, and a disagreement between the two is reported. Groups left come from
+    the live ticks in 02_STATUS.md. Pace = the hours still left (plan hours per group times
+    groups left) spread over the days from the subject's study window (or today) to its
+    finish-by date, compared with the plan's hours a day."""
+    t = t or today()
+    plan, status = D['plan'], D['status']
+    web = {}
+    for e in (((D.get('export') or {}).get('schedule') or {}).get('exams') or []):
+        try:
+            web[e.get('subject')] = datetime.date.fromisoformat(e['date'])
+        except (KeyError, TypeError, ValueError):
+            pass
+    budget = plan.get('daily_hours') or 3
+    sd = (lambda d: f'{d:%a} {d.day} {d:%b}' if d else '-')  # no year: one exam season
+    warnings, subs = [], []
+    keys = [k for k in SUBJECT_ORDER if k in plan.get('exam', {}) or k in web or k in plan['finish']]
+    for key in keys:
+        name = desk_name(key)
+        exam = plan.get('exam', {}).get(key) or web.get(key)
+        if key in plan.get('exam', {}) and key in web and web[key] != plan['exam'][key]:
+            warnings.append(f'{name}: the plan says the exam is on {nice_day(plan["exam"][key], t)}, '
+                            f'the study-desk website says {nice_day(web[key], t)}. The plan date is used here; '
+                            'correct whichever one is wrong.')
+        g = status.get(key, [])
+        total, done = len(g), sum(1 for x in g if x['done'])
+        left = total - done
+        ph, pg = plan.get('hours', {}).get(key), plan.get('groups', {}).get(key)
+        hours_left = round(ph / pg * left, 1) if ph and pg else None
+        fin, safe = plan['finish'].get(key), plan['safe'].get(key)
+        win = next((w for w in plan['windows'] if w.get('subject') == key and w.get('start')), None)
+        start = win['start'] if win else None
+        begin = max(t, start) if start else t
+        days_avail = (fin - begin).days + 1 if fin else None  # finish-by day counts
+        need_h = need_g = None
+        if left and days_avail and days_avail > 0:
+            need_g = left / days_avail
+            if hours_left is not None:
+                need_h = hours_left / days_avail
+        to_exam = (exam - t).days if exam else None
+        papers = [p for p in plan['papers'] if p['subject'] == key and p['date'] and p['date'] >= t
+                  and (not exam or p['date'] < exam)]
+        if exam and to_exam < 0:
+            state, why = 'over', 'exam over'
+        elif exam and to_exam == 0:
+            state, why = 'today', 'exam today: the one-page sheets and the formula lists only, nothing new'
+        elif total and not left:
+            state, why = 'done', 'all groups ticked: revision and papers'
+        elif not total:
+            state, why = 'unknown', 'no groups for it in 02_STATUS.md'
+        elif safe and t > safe:
+            state, why = 'danger', f'past the latest safe date {sd(safe)}: cut the least important topics, keep the papers'
+        elif fin and t > fin:
+            state, why = 'late', f'{(t - fin).days} days past finish-by, latest safe date {sd(safe)}'
+        elif need_h is not None and need_h > budget + 0.05:
+            state, why = 'behind', f'needs {need_h:.1f} h a day to finish on time, the plan has {budget:g}'
+        elif start and t < start:
+            state, why = 'later', f'starts {sd(start)}' + (f', then {need_h:.1f} h a day' if need_h is not None else '')
+        else:
+            state, why = 'on track', (f'{need_h:.1f} h a day keeps it on time' if need_h is not None else 'on time')
+        subs.append({
+            'key': key, 'name': name, 'exam': exam, 'to_exam': to_exam, 'total': total, 'done': done,
+            'left': left, 'hours_left': hours_left, 'finish': fin, 'safe': safe, 'start': start,
+            'to_finish': (fin - t).days if fin else None, 'to_safe': (safe - t).days if safe else None,
+            'need_h': need_h, 'need_g': need_g, 'state': state, 'why': why,
+            'buffer': (exam - max(fin, t)).days if exam and fin and left else (to_exam if exam else None),
+            'papers': papers, 'next_paper': papers[0] if papers else None,
+        })
+    order = sorted([s for s in subs if s['exam']], key=lambda s: s['exam'])
+    prev = None
+    for s in order:
+        s['gap'] = (s['exam'] - prev).days if prev else None
+        prev = s['exam']
+    upcoming = [s for s in order if s['to_exam'] >= 0]
+    return {'today': t, 'subjects': subs, 'by_exam': order, 'next': upcoming[0] if upcoming else None,
+            'first': order[0]['exam'] if order else None, 'last': order[-1]['exam'] if order else None,
+            'budget': budget, 'warnings': warnings,
+            'hours_left': sum(s['hours_left'] or 0 for s in subs if s['state'] != 'over'),
+            'source': 'plan' if plan.get('exam') else 'study-desk' if web else None}
 
 
 # ---------------------------------------------------------------- study desk: timer and sessions
@@ -1312,6 +1442,66 @@ def export_minutes(tabs):
     return out
 
 
+def buffer_words(s):
+    """[] or ['50 days to revise before the exam'], said right for a subject that is late."""
+    if s['buffer'] is None or not s['left'] or s['state'] in ('over', 'today'):
+        return []
+    late = s['finish'] and s['to_finish'] < 0
+    return [f'{s["buffer"]} days to the exam' if late else f'{s["buffer"]} days to revise before the exam']
+
+
+def board_markdown(B, base=None):
+    """The board exam countdown as a Super-MD section (dashboard and `mdv --board`)."""
+    t = B['today']
+    L = ['## Board exam countdown', '']
+    if not B['by_exam']:
+        return L + ['No exam dates found: add an Exam column to 07_COMPLETION_PLAN.md.', '']
+    for w in B['warnings']:
+        L += [f'> [!WARNING] {w}', '']
+    nx = B['next']
+    if nx:
+        when = exam_left_text(nx['to_exam'])
+        extra = f' ({weeks_days(nx["to_exam"])})' if nx['to_exam'] > 1 else ''
+        L.append(f'**The {nx["name"]} board exam is today ({nice_day(nx["exam"], t)}).**' if nx['to_exam'] == 0 else
+                 f'**Next board exam: {nx["name"]} on {nice_day(nx["exam"], t)}, {when}{extra}.**')
+    else:
+        L.append('**All board exams are over.**')
+    over = sum(1 for s in B['by_exam'] if s['to_exam'] < 0)
+    L.append(f'Board exams run from {nice_day(B["first"], t)} to {nice_day(B["last"], t)}'
+             + (f'; {over} of {len(B["by_exam"])} done' if over else '')
+             + (f'. About {B["hours_left"]:g} hours of chapter study are left, at {B["budget"]:g} hours a day in the plan.'
+                if B['hours_left'] else '.'))
+    short = (lambda d: f'{d:%a} {d.day} {d:%b}' if d else '-')
+    L += ['', '| Subject | Exam | Countdown | Groups left | Finish by | Status |', '|---|---|---|---|---|---|']
+    for s in B['by_exam']:
+        fin = s['finish']
+        fin_txt = short(fin) + ('' if not fin or not s['left'] or s['state'] == 'over' else
+                                f' ({plural(s["to_finish"], "day")})' if s['to_finish'] >= 0 else f' ({-s["to_finish"]} late)')
+        status = {'behind': '**behind**', 'late': '**late**', 'danger': '**danger**', 'done': 'done', 'today': '**today**',
+                  'unknown': '?'}.get(s['state'], s['state'])
+        L.append(f'| {s["name"]}{" (next)" if nx and s is nx else ""} | {short(s["exam"])} | '
+                 f'{exam_left_text(s["to_exam"])} | {s["left"]} of {s["total"]} | {fin_txt} | {status} |')
+    L.append('')
+    for s in B['by_exam']:
+        if s['state'] == 'over':
+            continue
+        bits = [s['why']]
+        bits += buffer_words(s)
+        p = s['next_paper']
+        if p:
+            more = len(s['papers']) - 1
+            paper = p['paper'].split(', then')[0]  # the paper; its marking scheme is in the plan
+            paper = relink(paper, base) if base else paper
+            bits.append(f'next paper {nice_day(p["date"], t)} ({plural((p["date"] - t).days, "day")}): {paper}'
+                        + (f', then {more} more before the exam' if more > 0 else ''))
+        L.append(f'- **{s["name"]}**: ' + '; '.join(bits) + '.')
+    gaps = [f'{s["gap"]} days before {s["name"]}' for s in B['by_exam'][1:] if s['to_exam'] >= 0]
+    if gaps:
+        L += ['', 'Gaps between exams: ' + ', '.join(gaps) + '. A short gap means that subject\'s revision must be done before the exam before it.']
+    L.append('')
+    return L
+
+
 def desk_markdown():
     """Build the study desk page (Super-MD) from the export, the plan files and the local timer."""
     D = desk_data()
@@ -1360,6 +1550,9 @@ def desk_markdown():
         L.append('- Studied today: nothing timed yet.')
     L.append('')
 
+    # ---- board exam countdown
+    L += board_markdown(board(D, t), plan_dir())
+
     # ---- today
     plan = D['plan']
     status = D['status']
@@ -1397,7 +1590,7 @@ def desk_markdown():
         L.append(f'- Redo {len(due_mis)} logged mistake{"s" if len(due_mis) != 1 else ""} (list below).')
     soon = [p for p in plan['papers'] if p['date'] and 0 <= (p['date'] - t).days <= 14]
     for p in soon:
-        L.append(f'- Paper on {p["label"]} ({(p["date"] - t).days} days): {desk_name(p["subject"])}, '
+        L.append(f'- Paper on {p["label"]} ({plural((p["date"] - t).days, "day")}): {desk_name(p["subject"])}, '
                  + relink(p['paper'], plan_dir()))
     L.append('')
 
@@ -1422,19 +1615,6 @@ def desk_markdown():
                  f'{fin.strftime("%d %b") if fin else "-"} | {"" if days is None else (str(days) if days >= 0 else f"{-days} late")} | '
                  f'{hours.get(key, 0) / 60:.1f} |')
     L += ['', f'{all_done} of {all_total} chapter groups ticked in 02_STATUS.md.', '']
-
-    # ---- exam countdown
-    exams = (data or {}).get('schedule', {}).get('exams', []) if data else []
-    if exams:
-        L += ['## Exam countdown', '', '| Subject | Date | Countdown |', '|---|---|---|']
-        for e in sorted(exams, key=lambda x: x.get('date') or ''):
-            left = ''
-            try:
-                left = f'{(datetime.date.fromisoformat(e["date"]) - t).days} days left'
-            except Exception:
-                pass
-            L.append(f'| {desk_name(e.get("subject"))} | {e.get("date", "")} | {left} |')
-        L.append('')
 
     # ---- time: by subject and the last 7 days
     local = {}
@@ -1555,6 +1735,17 @@ def watch_desk(view):
             except Exception:
                 pass
         time.sleep(1.0)
+
+
+def run_board():
+    """Print the board exam countdown only (days left, pace, next papers)."""
+    md = '\n'.join(board_markdown(board(desk_data()), plan_dir())) + '\n'
+    with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False, encoding='utf-8') as f:
+        f.write(md)
+    try:
+        sys.stdout.write(render_file(f.name))
+    finally:
+        os.unlink(f.name)
 
 
 def run_desk(plain):
@@ -1754,6 +1945,9 @@ def main():
 
     if '--tui' in flags:
         return run_tui()
+
+    if '--board' in flags:
+        return run_board()
 
     # ---- study desk: timer, pomodoro, manual log, mistakes, chapter ticks
     if '--start' in flags:

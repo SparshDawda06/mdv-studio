@@ -60,11 +60,20 @@ mdv --desk --print    # the same page as plain text
 The desk is one page built from `~/study`:
 
 - **Right now:** the running timer and the time studied today.
+- **Board exam countdown:** the next board exam and the days left, then one row per subject
+  in exam order: exam date, days left, groups left, finish-by date and a status. Under the
+  table, one line per subject says the pace needed (hours a day from the plan's hours per
+  group times the groups still unticked, over the days to finish-by), the days left to revise
+  and the next paper. Statuses: *on track*, *later* (its study window has not started),
+  *behind* (needs more hours a day than the plan's 3), *late* (past finish-by), *danger*
+  (past the latest safe date), *today*, *over*. It also lists the gaps between exams.
+  Exam dates come from the Exam column of `07_COMPLETION_PLAN.md`; the study-desk export is
+  only a fallback, and the page warns when the two disagree. `mdv --board` prints this part alone.
 - **Today:** the main work for today's window in `00_Plan/07_COMPLETION_PLAN.md`, the next
   unticked group in `00_Plan/02_STATUS.md`, today's study-desk plan if there is one, and drills
   (flashcards due, mistakes due for a redo, papers in the next 14 days).
 - **Progress per subject:** groups ticked, finish-by date, days left, hours timed.
-- **Exam countdown, time by subject, the last 7 days, mistakes and mocks.**
+- **Time by subject, the last 7 days, mistakes and mocks.**
 
 Website numbers come from the study-desk export in `09_Study_Desk_Data/study_desk_export.json`.
 When the export is more than a day old, or the last session in it is old, the page says so and
@@ -120,6 +129,10 @@ bars. While a timer runs, the Study tab and the tab bar show a stopwatch countin
 | `a` | open or close the AI panel |
 | `A` | the full interactive agent, then back to the TUI |
 | `?` `q` | all keys, quit |
+
+The Board tab shows the same countdown as the desk (next exam, days left, gaps between
+exams, pace and status per subject), a week-by-week strip from this week to the last exam
+(━ chapters, · revision, P a paper, ◆ the exam) and the papers in the next 21 days.
 
 The AI panel opens on the right of any tab. It runs the study agent (pi on qwen4, same brief)
 with the text of the tab you are looking at, so "what should I do with this?" works. Type a
@@ -182,6 +195,7 @@ mdv --quiz [PATH ...] [--new N]   flashcard quiz
 mdv --due [PATH ...]        flashcard counts
 mdv --toggle SRC LINE       tick/untick the checklist item on a line (used by <Space>x)
 mdv --desk [--print]        the study desk
+mdv --board                 board exam countdown only
 mdv --start SUBJECT [topic] | --stop | --timer
 mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
 mdv --log SUBJECT MINUTES [topic]
