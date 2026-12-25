@@ -427,7 +427,7 @@ def practice_rows(D, cards, srs, at):
     L.append(head('Mistakes', 'f fixes one, m logs one'))
     L.append([(f'  {len(open_m)} open, ', ''), (f'{len(due_m)} due for redo today', 'due' if due_m else 'dim')])
     L.append('')
-    for i, m in enumerate(open_m[:12], 1):
+    for i, m in enumerate(open_m, 1):  # all of them: f takes any number
         st = 'late' if m['redo'] < tstr else 'due' if m['redo'] == tstr else 'dim'
         L.append([(f'  {i:>2}. ', 'dim'), (f'{mdv.desk_name(m["subject"])}', 'acc'),
                   (f' · {m["chapter"]}' if m['chapter'] else '', 'dim'), (f' [{m["type"]}] ', 'dim'),
