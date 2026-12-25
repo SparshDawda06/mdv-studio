@@ -889,28 +889,57 @@ def loop(stdscr):
         return body
 
     def help_page():
-        h, w = stdscr.getmaxyx()
-        stdscr.erase()
-        put(stdscr, 0, 0, [(' Keys ', 'brand'), ('  any key closes', 'foot')], w, fill='bar')
-        cols = 2 if w >= 90 else 1
-        cw = w // cols
-        y, x = 2, 1
-        for title, items in HELP:  # a section moves whole to the second column when it does not fit
+        """All keys. Two columns on a wide screen; j/k (arrows, Space) scroll when it is taller
+        than the screen; any other key closes."""
+        blocks = []
+        for title, items in HELP:
             block = [[(title, 'h')]]
             for it in items:
                 key, sep, rest = it.partition('   ')
                 block.append([('  ' + key, 'acc'), (sep + rest, '')])
-            if y + len(block) > h - 1 and x == 1 and cols == 2:
-                y, x = 2, cw + 1
-            for row in block:
-                if y < h - 1:
-                    put(stdscr, y, x, row, cw - 2)
-                y += 1
-            y += 1
-        stdscr.refresh()
+            blocks.append(block + [''])
+        top = 0
         stdscr.timeout(-1)
-        stdscr.getch()
-        stdscr.timeout(TICK_MS)
+        try:
+            while True:
+                h, w = stdscr.getmaxyx()
+                cols = 2 if w >= 90 else 1
+                cw = w // cols
+                left, right = [], []
+                half = sum(len(b) for b in blocks) / cols
+                for block in blocks:  # a section stays whole in one column
+                    (left if cols == 1 or len(left) + len(block) / 2 <= half else right).extend(block)
+                lines = [(i, left[i] if i < len(left) else '', right[i] if i < len(right) else '')
+                         for i in range(max(len(left), len(right)))]
+                room = max(1, h - 3)
+                top = max(0, min(top, len(lines) - room))
+                stdscr.erase()
+                more = len(lines) > room
+                put(stdscr, 0, 0, [(' Keys ', 'brand'), ('  j/k scroll · any other key closes' if more
+                                                         else '  any key closes', 'foot')], w, fill='bar')
+                for y, (_, l, r) in enumerate(lines[top:top + room]):
+                    put(stdscr, 2 + y, 1, l, cw - 2)
+                    if cols == 2:
+                        put(stdscr, 2 + y, cw + 1, r, cw - 2)
+                if more:
+                    note = f' {top + 1}-{min(len(lines), top + room)} of {len(lines)} lines '
+                    put(stdscr, h - 1, max(0, w - len(note) - 1), [(note, 'faint')], len(note))
+                stdscr.refresh()
+                k = stdscr.getch()
+                if k == curses.KEY_RESIZE:
+                    continue
+                if more and k in (ord('j'), curses.KEY_DOWN):
+                    top += 1
+                elif more and k in (ord('k'), curses.KEY_UP):
+                    top -= 1
+                elif more and k in (ord(' '), curses.KEY_NPAGE, 4):
+                    top += room - 1
+                elif more and k in (curses.KEY_PPAGE, 21):
+                    top -= room - 1
+                else:
+                    return
+        finally:
+            stdscr.timeout(TICK_MS)
 
     body = draw()
     last_sec = int(time.time())
