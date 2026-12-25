@@ -104,6 +104,30 @@ Before each session every `00_Plan/*.md` file is copied to
 
 `MDV_PI` picks the pi program (default `~/.local/bin/pi`, then `pi` on PATH).
 
+## Terminal study desk (`mdv --tui`)
+
+Six tabs, the same screens as the study-desk website: Study, Plan, Board, History, Practice and
+Library. It is in colour: green for done, yellow for due, red for late, with coloured progress
+bars. While a timer runs, the Study tab and the tab bar show a stopwatch counting every second.
+
+| Keys | What they do |
+|---|---|
+| `h` `l`, arrows, Tab | previous and next tab |
+| `j` `k`, arrows, PgUp PgDn | scroll (on Library: move the selection) |
+| `g` `G` | top and bottom |
+| `1`-`5` `x` `p` `L` | Study: start a subject, stop, pomodoro, log minutes |
+| `t` / `f` `m` `c` | Plan: tick a group / Practice: fix or log a mistake, quiz |
+| `a` | open or close the AI panel |
+| `A` | the full interactive agent, then back to the TUI |
+| `?` `q` | all keys, quit |
+
+The AI panel opens on the right of any tab. It runs the study agent (pi on qwen4, same brief)
+with the text of the tab you are looking at, so "what should I do with this?" works. Type a
+question and press Enter. The answer streams in while the TUI keeps running. Commands the agent
+runs show as `ran bash: ...`. Follow-ups stay in one conversation (kept in
+`~/.local/share/mdv-studio/tui-sessions`, apart from `mdv --agent` chats). `K` stops an answer,
+`N` starts a new conversation, `[` and `]` scroll the panel.
+
 ## Study folder mode
 
 ```

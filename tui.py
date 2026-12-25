@@ -8,12 +8,17 @@ The screens read the same data as `mdv --desk`: the study-desk export in
 state. Actions write through the same tested mdv functions the commands use, so
 the timer, mistakes and chapter ticks behave exactly like the commands.
 
-Keys: Tab or right arrow goes to the next tab, left arrow back. Up and down
-scroll. 1 to 5 start a subject timer on the Study tab. x stops, p starts a
-pomodoro, l logs minutes. On Plan, t ticks a chapter (it asks for your words).
+Keys: h and l (or the left and right arrows, or Tab) switch tabs. j and k (or the
+up and down arrows) scroll, PgUp and PgDn page, g and G go to the top and the
+bottom. 1 to 5 start a subject timer on the Study tab, x stops, p starts a
+pomodoro, L logs minutes. On Plan, t ticks a chapter (it asks for your words).
 On Practice, f fixes a mistake, m logs one, c runs the flashcard quiz. On
-Library, Enter opens a folder or a note in neovim, u goes up. ? shows the keys,
-q leaves.
+Library, Enter opens a folder or a note in neovim, u goes up.
+
+a opens the AI panel on any tab: pi on the local qwen4 with the study brief and
+the text of the tab you are on. Type a question, Enter sends it; the answer
+streams in beside the tab while the TUI keeps running. a closes the panel, A
+leaves for the full interactive agent and comes back. ? shows all keys, q leaves.
 """
 import contextlib
 import curses
@@ -48,26 +53,31 @@ mdv = importlib.util.module_from_spec(spec)
 _loader.exec_module(mdv)
 
 TABS = ['Study', 'Plan', 'Board', 'History', 'Practice', 'Library']
+NAV = 'a AI · h/l tabs · j/k scroll · g/G top/end · ? help · q quit'
 FOOT = {
-    'Study': '1-5 start a subject · x stop · p pomodoro · l log minutes · Tab next · a AI · ? keys · q leave',
-    'Plan': 't tick a chapter (asks your words) · Tab next · a AI · ? keys · q leave',
-    'Board': 'Tab next · a AI · ? keys · q leave',
-    'History': 'Tab next · a AI · ? keys · q leave',
-    'Practice': 'f fix a mistake · m log a mistake · c flashcard quiz · Tab next · a AI · ? keys · q leave',
-    'Library': 'Enter open folder or note · u up · Tab next · a AI · ? keys · q leave',
+    'Study': '1-5 start · x stop · p pomodoro · L log time · ' + NAV,
+    'Plan': 't tick a group · ' + NAV,
+    'Board': NAV,
+    'History': NAV,
+    'Practice': 'f fix mistake · m log mistake · c quiz · ' + NAV,
+    'Library': 'Enter open · u up · j/k select · g/G first/last · a AI · h/l tabs · ? help · q quit',
 }
 HELP = [
     ('Study', ['1 to 5   start the subject timer (asks for a topic)', 'x   stop the timer and log the time',
-               'p   pomodoro blocks for the chosen subject', 'l   log minutes you studied away from the PC']),
-    ('Plan', ['t   tick a chapter group: it asks which subject and number, then your own words',
-              '      the tick goes into 02_STATUS.md and is logged in TICK_LOG.md']),
-    ('Board', ['read only: days to the target and the exams, progress per subject, paper dates']),
-    ('History', ['read only: the last seven study days, minutes per subject']),
+               'p   pomodoro blocks (asks which subject)', 'L   log minutes studied away from the PC']),
+    ('Plan', ['t   tick a group: subject, number, your own words',
+              '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
+    ('Board and History', ['   read only: exams, progress, papers, last 7 days']),
     ('Practice', ['f   fix the mistake you name (marks it done)', 'm   log a new mistake',
-                  'c   the flashcard quiz (leaves the TUI for it)']),
-    ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder']),
-    ('Everywhere', ['Tab or right   next tab · left or Backspace   previous tab',
-                    'Up and down   scroll · ?   this page · q   leave']),
+                  'c   the flashcard quiz (comes back here after)']),
+    ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
+                 'j/k   move the selection; g/G first and last']),
+    ('AI panel', ['a   open or close the panel on any tab', 'i   type a question (Enter sends, Esc stops)',
+                  'K   stop the answer · N   new conversation', '[ ]   scroll the panel up and down',
+                  'A   the full interactive agent, then back here']),
+    ('Moving around', ['h l   previous and next tab (also arrows, Tab)', 'j k   scroll (also up and down arrows)',
+                       'PgUp PgDn   a page (also Ctrl-U, Ctrl-D, Space)', 'g G   top and bottom (also Home, End)',
+                       '?   this page · q   leave']),
 ]
 
 
@@ -763,6 +773,12 @@ def loop(stdscr):
             w if state['panel'] else 0)
         bw = w - pw if pw < w else 0
         body_h = max(1, h - 4)
+        if TABS[state['tab']] == 'Library':  # keep the selected line on screen (2 header rows)
+            sel = state['lib_at'] + 2
+            if sel < state['top'] or state['lib_at'] == 0:
+                state['top'] = 0 if state['lib_at'] == 0 else sel
+            elif sel >= state['top'] + body_h:
+                state['top'] = sel - body_h + 1
         state['top'] = max(0, min(state['top'], max(0, len(body) - body_h)))
         if bw > 1:
             for i, r in enumerate(body[state['top']:state['top'] + body_h]):
@@ -789,16 +805,21 @@ def loop(stdscr):
         h, w = stdscr.getmaxyx()
         stdscr.erase()
         put(stdscr, 0, 0, [(' Keys ', 'brand'), ('  any key closes', 'foot')], w, fill='bar')
-        y = 2
-        for title, items in HELP:
-            if y >= h - 1:
-                break
-            put(stdscr, y, 1, [(title, 'h')], w - 2); y += 1
+        cols = 2 if w >= 90 else 1
+        cw = w // cols
+        y, x = 2, 1
+        for title, items in HELP:  # a section moves whole to the second column when it does not fit
+            block = [[(title, 'h')]]
             for it in items:
-                if y >= h - 1:
-                    break
                 key, sep, rest = it.partition('   ')
-                put(stdscr, y, 1, [('  ' + key, 'acc'), (sep + rest, '')], w - 2); y += 1
+                block.append([('  ' + key, 'acc'), (sep + rest, '')])
+            if y + len(block) > h - 1 and x == 1 and cols == 2:
+                y, x = 2, cw + 1
+            for row in block:
+                if y < h - 1:
+                    put(stdscr, y, x, row, cw - 2)
+                y += 1
+            y += 1
         stdscr.refresh()
         stdscr.timeout(-1)
         stdscr.getch()
@@ -868,18 +889,40 @@ def loop(stdscr):
                 state['pscroll'] = max(0, state['pscroll'] - 5); body = draw(); continue
             if k == 27:
                 state['panel'] = False; body = draw(); continue
-        if k in (curses.KEY_RIGHT, 9):
+        lib = TABS[state['tab']] == 'Library'
+        last = max(0, len(state['lib'][0]) + len(state['lib'][1]) - 1)
+        page = max(1, stdscr.getmaxyx()[0] - 5)
+        if k in (curses.KEY_RIGHT, 9, ord('l')):
             state['tab'] = (state['tab'] + 1) % len(TABS); state['top'] = 0
-        elif k in (curses.KEY_LEFT, 127, curses.KEY_BACKSPACE):
+        elif k in (curses.KEY_LEFT, curses.KEY_BTAB, ord('h'), 127, curses.KEY_BACKSPACE):
             state['tab'] = (state['tab'] - 1) % len(TABS); state['top'] = 0
         elif k in (curses.KEY_DOWN, ord('j')):
-            if TABS[state['tab']] == 'Library':
-                state['lib_at'] = min(len(state['lib'][0]) + len(state['lib'][1]) - 1, state['lib_at'] + 1)
-            state['top'] = min(n - 1, state['top'] + 1)
+            if lib:
+                state['lib_at'] = min(last, state['lib_at'] + 1)
+            else:
+                state['top'] = min(n - 1, state['top'] + 1)
         elif k in (curses.KEY_UP, ord('k')):
-            if TABS[state['tab']] == 'Library':
+            if lib:
                 state['lib_at'] = max(0, state['lib_at'] - 1)
-            state['top'] = max(0, state['top'] - 1)
+            else:
+                state['top'] = max(0, state['top'] - 1)
+        elif k in (curses.KEY_NPAGE, 4, ord(' ')):  # PgDn, Ctrl-D, Space
+            if lib:
+                state['lib_at'] = min(last, state['lib_at'] + page)
+            else:
+                state['top'] = min(n - 1, state['top'] + page)
+        elif k in (curses.KEY_PPAGE, 21):  # PgUp, Ctrl-U
+            if lib:
+                state['lib_at'] = max(0, state['lib_at'] - page)
+            else:
+                state['top'] = max(0, state['top'] - page)
+        elif k in (ord('g'), curses.KEY_HOME):
+            state['top'] = 0
+            state['lib_at'] = 0
+        elif k in (ord('G'), curses.KEY_END):
+            state['top'] = n  # draw() pulls it back to the last full page
+            if lib:
+                state['lib_at'] = last
         else:
             action = tab_key(stdscr, state, k)
             if action:
@@ -900,8 +943,16 @@ def tab_key(stdscr, state, k):
             out, _ = captured(mdv.timer_stop)
             state['msg'] = out.splitlines()[-1] if out else 'stopped.'
         elif k == ord('p'):
-            return ('pomo', mdv.SUBJECT_ORDER[0])
-        elif k == ord('l'):
+            run = data()[0]['timer'].get('running') or {}
+            here = run.get('subject') if run.get('subject') in mdv.SUBJECT_ORDER else mdv.SUBJECT_ORDER[0]
+            said = ask(stdscr, f'pomodoro subject, 1-5 or a name (Enter for {mdv.desk_name(here)}): ')
+            try:
+                if said.isdigit() and 1 <= int(said) <= len(mdv.SUBJECT_ORDER):
+                    return ('pomo', mdv.SUBJECT_ORDER[int(said) - 1])
+                return ('pomo', mdv.subject_key(said) if said else here)
+            except SystemExit as e:
+                state['msg'] = str(e.code)
+        elif k == ord('L'):
             try:
                 key = mdv.subject_key(ask(stdscr, 'subject (accounts, maths, english, eco, bst): '))
                 mins = mdv.minutes_arg(ask(stdscr, 'minutes: '), 'minutes')
