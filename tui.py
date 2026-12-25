@@ -1246,9 +1246,14 @@ def tab_key(stdscr, state, k):
         return None
 
 
+def stopped_msg(out):
+    """The over-4-hours warning goes first, so a narrow footer cannot cut it off."""
+    return '\n'.join(sorted(out.splitlines(), key=lambda x: not x.startswith('Warning:')))
+
+
 def started_msg(out):
     """timer_start's words, with the TUI key instead of the command line."""
-    return out.replace('Stop it with: mdv --stop', 'x stops it.')
+    return stopped_msg(out.replace('Stop it with: mdv --stop', 'x stops it.'))
 
 
 def ticked_msg(out):
@@ -1274,7 +1279,7 @@ def _tab_key(stdscr, state, k):
             topic = ask(stdscr, f'{mdv.desk_name(key)}{note}: topic, Enter for none, Esc cancels:')
             act(state, mdv.timer_start, key, topic, pick=started_msg)
         elif k == ord('x'):
-            act(state, mdv.timer_stop)
+            act(state, mdv.timer_stop, pick=stopped_msg)
         elif k == ord('p'):
             run = running_block(data()[0]) or {}
             here = run.get('subject') if run.get('subject') in mdv.SUBJECT_ORDER else mdv.SUBJECT_ORDER[0]
