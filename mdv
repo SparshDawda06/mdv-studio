@@ -1592,10 +1592,11 @@ def _guess_chapter(subject, text, status, files):
     if not f:
         return ''
     r = os.path.relpath(f, default_study())
-    unit = set(_words(os.path.dirname(r).split(os.sep, 2)[-1].replace('_', ' ').replace('/', ' ')))
-    whole = set(_words(r.replace('_', ' ').replace('/', ' ')))
+    folder = {'note'}  # the folder is called notes, and a group can hold that word too: "Balance Sheet + notes"
+    unit = set(_words(os.path.dirname(r).split(os.sep, 2)[-1].replace('_', ' ').replace('/', ' '))) - folder
+    whole = set(_words(r.replace('_', ' ').replace('/', ' '))) - folder
     return (unit and _match_group(subject, unit, status)) or _match_group(subject, whole, status) or \
-        os.path.splitext(os.path.basename(f))[0].lstrip('Ch0123456789_').replace('_', ' ')
+        re.sub(r'^(Ch)?[0-9_]+', '', os.path.splitext(os.path.basename(f))[0]).replace('_', ' ')
 
 
 def mistake_entries(D):

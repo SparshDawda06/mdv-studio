@@ -461,6 +461,35 @@ class Desk(unittest.TestCase):
         # the log itself is not changed by the report
         self.assertIn('| Accountancy |  | concept | goodwill hidden goodwill formula |', self.read('00_Plan/MISTAKES.md'))
 
+    def test_a_guessed_chapter_does_not_come_from_the_folder_name_notes(self):
+        """A group in 02_STATUS.md says "Balance Sheet + notes", and every chapter lies in a folder called notes."""
+        self.write('00_Plan/02_STATUS.md', STATUS + '- [ ] Dissolution\n'
+                   '- [ ] Share capital: pro-rata, forfeiture, reissue, Balance Sheet + notes (Book-2, 24 total)\n\n'
+                   '## Business Studies (80)\n\n- [ ] Ch 6-8 Staffing, Directing, Controlling (20)\n'
+                   '- [ ] Ch 1-3 Nature of management, Principles, Business environment (16)\n')
+        acc, bst = '01_Accountancy/notes/', '02_Business_Studies/notes/'
+        for d in (acc, bst):
+            os.makedirs(os.path.join(self.study, d))
+        self.write(acc + '02_Goodwill.md', '## Super profit method\n## Capitalisation method\n')
+        self.write(acc + '05_Dissolution.md', '## Realisation account\n## Unrecorded assets\n')
+        self.write(acc + '06_Share_Capital.md', '## Pro-rata allotment\n')
+        self.write(acc + '11_Computerised_Accounting.md', '## Spreadsheet formulas\n')
+        self.write(bst + '06_Staffing.md', '## Sources of recruitment\n')
+        self.write(bst + '08_Controlling.md', '## Critical point control\n## Management by exception\n')
+        self.mdv('--mistake', 'accounts', 'concept', 'capitalisation of super profit wrong')
+        self.mdv('--mistake', 'accounts', 'concept', 'realisation account: unrecorded asset left out')
+        self.mdv('--mistake', 'accounts', 'concept', 'excess money of a pro-rata allotment')
+        self.mdv('--mistake', 'accounts', 'concept', 'spreadsheet formula copied wrongly')
+        self.mdv('--mistake', 'bst', 'concept', 'critical point control mixed up with exception')
+        out = self.mdv('--mistakes').stdout
+        for drill in (f'Accountancy - Goodwill: Reread {acc}02_Goodwill.md,',
+                      f'Accountancy - Dissolution: Reread {acc}05_Dissolution.md,',
+                      f'Accountancy - Share capital: pro-rata: Reread {acc}06_Share_Capital.md,',  # a real one
+                      f'Accountancy - Computerised Accounting: Reread {acc}11_Computerised_Accounting.md,',
+                      f'Business Studies - Controlling: Reread {bst}08_Controlling.md,'):  # not the group's first chapter
+            with self.subTest(drill):
+                self.assertIn(drill, out)
+
     def test_mistakes_report_reads_study_desk_and_practice_answers(self):
         data = json.loads(self.read('09_Study_Desk_Data/study_desk_export.json'))
         data['tables']['mistakes'] = {'rows': [
