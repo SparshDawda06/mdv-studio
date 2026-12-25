@@ -804,6 +804,9 @@ class Agent:
         except (RuntimeError, OSError, SystemExit) as e:
             self.log.append(['err', str(e)])
             return None
+        except (ValueError, KeyError, TypeError, AttributeError) as e:  # a damaged data file, as in act()
+            self.log.append(['err', f'a data file is damaged ({type(e).__name__}: {e}).'])
+            return None
         env = dict(os.environ, MDV_BIN=mdv_bin())
         try:
             env['PATH'] = mdv.agent_shim() + os.pathsep + env.get('PATH', '')
@@ -1389,7 +1392,10 @@ def _tab_key(stdscr, state, k):
         elif k == ord('c'):
             return ('quiz',)
         elif k in (ord('s'), ord('o')):
-            drills = analysis()['drills']
+            found = act(state, analysis)  # a damaged file is said in the footer, it must not close the TUI
+            if found is None:
+                return None
+            drills = found['drills']
             if not drills:
                 state['msg'] = 'no drills yet: log mistakes with m first.'
                 return None

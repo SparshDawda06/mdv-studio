@@ -141,6 +141,14 @@ class Tui(unittest.TestCase):
         self.assertIn('Timer started: Accountancy - drill: Goodwill', msg)
         self.assertIn('x on the Study tab stops it.', msg)
 
+    def test_drill_keys_and_the_ai_panel_survive_a_damaged_mistakes_table(self):
+        self.write('09_Study_Desk_Data/study_desk_export.json', '{"tables": {"mistakes": {"rows": [null]}}}')
+        for key in 'so':
+            self.assertIn('damaged', self.keys('Practice', key))
+        a = self.tui.Agent()
+        a.ask('two', 'Practice', [])
+        self.assertIn('damaged', a.log[-1][1])
+
     # ---- drawing
 
     def test_wide_letters_never_pass_the_edge(self):
