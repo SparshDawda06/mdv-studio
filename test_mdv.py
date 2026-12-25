@@ -392,14 +392,27 @@ class Desk(unittest.TestCase):
         self.assertNotIn('Warning', self.mdv('--stop', now='2026-12-25T15:00:00').stdout)
 
     def test_pomodoro_leaves_a_timer_started_elsewhere_alone(self):
+        # The pomodoro gets a clock of its own: its first wait lasts exactly as long as the other window needs
+        # to start a timer, and then the 50 minutes are up. So the speed of the PC does not matter.
+        pomo = '''if 1:
+            import runpy, subprocess, sys, time
+            clock, ahead = time.time, 0
+            def wait(seconds):
+                global ahead
+                if not ahead:
+                    subprocess.run([sys.executable, sys.argv[0], '--start', 'maths'], check=True, capture_output=True)
+                ahead += 3600
+            time.time, time.sleep = (lambda: clock() + ahead), wait
+            sys.argv = sys.argv[1:]
+            runpy.run_path(sys.argv[0], run_name='__main__')'''
         env = dict(self.env)
         env.pop('MDV_NOW')
-        p = subprocess.Popen([sys.executable, MDV, '--pomo', 'bst', '--work', '0.03', '--break', '0.01',
-                              '--rounds', '2'], env=env, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
-        time.sleep(0.8)
-        subprocess.run([sys.executable, MDV, '--start', 'maths'], env=env, capture_output=True, timeout=30)
-        out, _ = p.communicate(timeout=60)
-        self.assertIn('changed in another window', out)
+        r = subprocess.run([sys.executable, '-c', pomo, MDV, '--pomo', 'bst', '--work', '50', '--rounds', '2'], env=env,
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Block 1/2', r.stdout)
+        self.assertIn('changed in another window', r.stdout)
+        self.assertNotIn('Block 2/2', r.stdout)
         run = json.loads(self.read('09_Study_Desk_Data/mdv_timer.json'))['running']
         self.assertEqual((run['subject'], run['kind']), ('maths', 'timer'))
 
@@ -460,6 +473,35 @@ class Desk(unittest.TestCase):
         self.assertIn('Drills from these mistakes', self.mdv('--desk', '--print').stdout)
         # the log itself is not changed by the report
         self.assertIn('| Accountancy |  | concept | goodwill hidden goodwill formula |', self.read('00_Plan/MISTAKES.md'))
+
+    def test_a_guessed_chapter_does_not_come_from_the_folder_name_notes(self):
+        """A group in 02_STATUS.md says "Balance Sheet + notes", and every chapter lies in a folder called notes."""
+        self.write('00_Plan/02_STATUS.md', STATUS + '- [ ] Dissolution\n'
+                   '- [ ] Share capital: pro-rata, forfeiture, reissue, Balance Sheet + notes (Book-2, 24 total)\n\n'
+                   '## Business Studies (80)\n\n- [ ] Ch 6-8 Staffing, Directing, Controlling (20)\n'
+                   '- [ ] Ch 1-3 Nature of management, Principles, Business environment (16)\n')
+        acc, bst = '01_Accountancy/notes/', '02_Business_Studies/notes/'
+        for d in (acc, bst):
+            os.makedirs(os.path.join(self.study, d))
+        self.write(acc + '02_Goodwill.md', '## Super profit method\n## Capitalisation method\n')
+        self.write(acc + '05_Dissolution.md', '## Realisation account\n## Unrecorded assets\n')
+        self.write(acc + '06_Share_Capital.md', '## Pro-rata allotment\n')
+        self.write(acc + '11_Computerised_Accounting.md', '## Spreadsheet formulas\n')
+        self.write(bst + '06_Staffing.md', '## Sources of recruitment\n')
+        self.write(bst + '08_Controlling.md', '## Critical point control\n## Management by exception\n')
+        self.mdv('--mistake', 'accounts', 'concept', 'capitalisation of super profit wrong')
+        self.mdv('--mistake', 'accounts', 'concept', 'realisation account: unrecorded asset left out')
+        self.mdv('--mistake', 'accounts', 'concept', 'excess money of a pro-rata allotment')
+        self.mdv('--mistake', 'accounts', 'concept', 'spreadsheet formula copied wrongly')
+        self.mdv('--mistake', 'bst', 'concept', 'critical point control mixed up with exception')
+        out = self.mdv('--mistakes').stdout
+        for drill in (f'Accountancy - Goodwill: Reread {acc}02_Goodwill.md,',
+                      f'Accountancy - Dissolution: Reread {acc}05_Dissolution.md,',
+                      f'Accountancy - Share capital: pro-rata: Reread {acc}06_Share_Capital.md,',  # a real one
+                      f'Accountancy - Computerised Accounting: Reread {acc}11_Computerised_Accounting.md,',
+                      f'Business Studies - Controlling: Reread {bst}08_Controlling.md,'):  # not the group's first chapter
+            with self.subTest(drill):
+                self.assertIn(drill, out)
 
     def test_mistakes_report_reads_study_desk_and_practice_answers(self):
         data = json.loads(self.read('09_Study_Desk_Data/study_desk_export.json'))
