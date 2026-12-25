@@ -69,7 +69,7 @@ HELP = [
     ('Plan', ['t   tick a group: subject, number, your own words',
               '   (goes into 02_STATUS.md, logged in TICK_LOG.md)']),
     ('Board and History', ['   read only: exams, progress, papers, last 7 days']),
-    ('Practice', ['f   fix the mistake you name (marks it done)', 'm   log a new mistake',
+    ('Practice', ['f   fix the mistake you name (adds a check a week later)', 'm   log a new mistake',
                   's   start the timer for a drill · o   open its notes',
                   'c   the flashcard quiz (comes back here after)']),
     ('Library', ['Enter   open a folder, or a note in neovim', 'u   go up one folder',
@@ -1013,17 +1013,14 @@ def tab_key(stdscr, state, k):
                 state['msg'] = str(e.code)
     elif tab == 'Practice':
         if k == ord('f'):
-            n_line = ask(stdscr, 'mistake number to fix: ')
+            n_line = ask(stdscr, 'mistake number to fix (you redid it right): ')
             try:
-                idx = int(n_line) - 1
-                open_m = [m for m in data()[0]['mistakes'] if not m['fixed']]
-                if 0 <= idx < len(open_m):
-                    mdv.toggle_checkbox(mdv.mistakes_path(), open_m[idx]['line'])
-                    state['msg'] = f'fixed mistake {idx + 1}.'
-                else:
-                    state['msg'] = 'no such mistake.'
+                out, _ = captured(mdv.fix_mistake, int(n_line))
+                state['msg'] = ' '.join(out.splitlines()[-1:]) or f'fixed mistake {n_line}.'
             except ValueError:
                 state['msg'] = 'a number, please.'
+            except SystemExit as e:
+                state['msg'] = str(e.code)
         elif k == ord('m'):
             try:
                 key = mdv.subject_key(ask(stdscr, 'subject: '), allow_other=False)

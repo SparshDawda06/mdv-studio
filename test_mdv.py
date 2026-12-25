@@ -352,6 +352,24 @@ class Desk(unittest.TestCase):
         self.assertIn('Accountancy - Goodwill: 2 mistakes', out)
         self.assertIn('overdue since 2026-12-24', out)
 
+    def test_fix_mistake_adds_one_check_a_week_later(self):
+        self.mdv('--mistake', 'eco', 'concept', 'AD gap divided by multiplier', '--chapter', 'Income')
+        self.assertIn('numbered 1 to 1', self.mdv('--fix-mistake', '2').stderr)
+        r = self.mdv('--fix-mistake', '1', today='2026-12-28')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Check again on 2027-01-04', r.stdout)
+        text = self.read('00_Plan/MISTAKES.md')
+        self.assertIn('- [x] 2026-12-25 | Economics | Income | concept | AD gap divided by multiplier |', text)
+        self.assertIn('- [ ] 2026-12-28 | Economics | Income | concept | check again: AD gap divided by '
+                      'multiplier | redo 2027-01-04', text)
+        early = self.mdv('--mistakes', today='2027-01-01').stdout
+        self.assertIn('1 logged, 0 still open.', early)  # the check is not a new mistake
+        due = self.mdv('--mistakes', today='2027-01-04').stdout
+        self.assertIn('Check again, without notes: AD gap divided by multiplier', due)
+        r = self.mdv('--fix-mistake', '1', today='2027-01-04')
+        self.assertIn('Fixed for good', r.stdout)
+        self.assertEqual(self.read('00_Plan/MISTAKES.md').count('check again'), 1)
+
     def test_tick_chapter_needs_sparshs_words_and_one_match(self):
         before = self.read('00_Plan/02_STATUS.md')
         self.assertIn('--said is required', self.mdv('--tick-chapter', 'accounts', 'goodwill').stderr)

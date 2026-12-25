@@ -79,6 +79,7 @@ shows the refresh command (`python3 ~/study/_tools/export_study_desk.py`).
 | Log time you did not time | `mdv --log eco 40 Money and banking` |
 | Log a mistake (redo in 3 days) | `mdv --mistake accounts concept "what went wrong" --chapter Goodwill` |
 | See mistake patterns and drills | `mdv --mistakes` (or `mdv --mistakes accounts`) |
+| A redo came out right | `mdv --fix-mistake 2` (number from the open list; adds a check a week later) |
 | List chapter groups and numbers | `mdv --chapters accounts` |
 | Tick a finished chapter group | `mdv --tick-chapter accounts 2 --said "I finished Goodwill"` |
 
@@ -108,6 +109,10 @@ A mistake logged without `--chapter` gets its chapter guessed from its words (02
 first, then note headings); the report says how many were guessed. The report never changes the
 log. With nothing logged it says so and suggests no drills. The desk page shows the first four
 drills, and the TUI Practice tab shows the patterns and drills.
+
+One right redo is not proof yet. `mdv --fix-mistake N` (or `f` on the TUI Practice tab) ticks the
+line and adds a `check again:` line due a week later; ticking that one ends it. Check-again lines
+show as drills when due but are not counted as new mistakes in the patterns.
 
 ## Study agent
 
@@ -211,6 +216,7 @@ mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
 mdv --log SUBJECT MINUTES [topic]
 mdv --mistake SUBJECT TYPE "text" [--chapter NAME]
 mdv --mistakes [SUBJECT]
+mdv --fix-mistake N
 mdv --chapters [SUBJECT]    list chapter groups (read only)
 mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "..."   (and --untick-chapter)
 mdv --agent [--print] [--dry-run] [message]

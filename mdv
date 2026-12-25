@@ -13,6 +13,7 @@
     mdv --log SUBJ MIN      log study that was not timed
     mdv --mistake SUBJ TYPE TEXT   add a line to 00_Plan/MISTAKES.md (redo in 3 days)
     mdv --mistakes [SUBJ]          patterns in the logged mistakes and the drills they call for
+    mdv --fix-mistake N            tick open mistake N as redone right; a first fix adds a check a week later
     mdv --chapters [SUBJ]   list the chapter groups in 02_STATUS.md with their numbers
     mdv --tick-chapter SUBJ N --said "..."   tick one group in 02_STATUS.md (Sparsh's word only)
     mdv --agent [message]   the study agent (pi on local qwen4) that can run all of the above
@@ -28,8 +29,10 @@ Environment overrides (mostly for tests):
     MDV_NOW=YYYY-MM-DDTHH:MM  pretend the time for the timer
     MDV_PI=path       the pi program for --agent (default ~/.local/bin/pi, then pi on PATH)
 """
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -710,7 +713,7 @@ USAGE = """usage: mdv FILE.md | DIR
        mdv --pomo SUBJECT [topic] [--work 50] [--break 10] [--rounds 4]
        mdv --log SUBJECT MINUTES [topic]
        mdv --mistake SUBJECT TYPE "what went wrong" [--chapter NAME]
-       mdv --mistakes [SUBJECT]
+       mdv --mistakes [SUBJECT] | --fix-mistake N
        mdv --chapters [SUBJECT]
        mdv --tick-chapter SUBJECT NUMBER_OR_TEXT --said "what Sparsh said"
        mdv --agent [--print] [--dry-run] [message]
@@ -1204,7 +1207,10 @@ def read_mistakes():
     return out
 
 
-def add_mistake(subject, mtype, text, chapter=''):
+RECHECK = 'check again: '
+
+
+def add_mistake(subject, mtype, text, chapter='', days=3, quiet=False):
     if mtype not in MISTAKE_TYPES:
         sys.exit(f'mdv: mistake type must be one of: {", ".join(MISTAKE_TYPES)}')
     text = ' '.join(text.split()).replace('|', '/')
@@ -1216,16 +1222,35 @@ def add_mistake(subject, mtype, text, chapter=''):
     else:
         body = ('# Mistake log\n\n'
                 'One line per mistake: date | subject | chapter | type | what went wrong | redo date.\n'
-                'Types: concept, careless, time, reading. Redo the question on its redo date, '
-                'then tick the line (Space x in mdv).\n\n')
+                'Types: concept, careless, time, reading. Redo the question on its redo date. '
+                'When it comes out right, run mdv --fix-mistake N (or f on the TUI Practice tab): '
+                'it ticks the line and adds a check a week later.\n\n')
     d = today()
     line = (f'- [ ] {d.isoformat()} | {desk_name(subject)} | {chapter.replace("|", "/")} | {mtype} | '
-            f'{text} | redo {(d + datetime.timedelta(days=3)).isoformat()}')
+            f'{text} | redo {(d + datetime.timedelta(days=days)).isoformat()}')
     if not body.endswith('\n'):
         body += '\n'
     write_atomic(path, body + line + '\n')
     refresh_desk_quietly()
-    print(f'Added to {path}:\n{line}')
+    if not quiet:
+        print(f'Added to {path}:\n{line}')
+    return line
+
+
+def fix_mistake(n):
+    """Tick open mistake number n (the order of the open list) as redone right. A first fix adds
+    a 'check again' redo a week later, because one right redo is not proof yet."""
+    open_m = [m for m in read_mistakes() if not m['fixed']]
+    if not 1 <= n <= len(open_m):
+        sys.exit(f'mdv: open mistakes are numbered 1 to {len(open_m)}' if open_m else 'mdv: no open mistakes')
+    m = open_m[n - 1]
+    with contextlib.redirect_stdout(io.StringIO()):
+        toggle_checkbox(mistakes_path(), m['line'])
+    if m['text'].startswith(RECHECK.strip()):
+        print(f'Fixed for good: {m["text"][len(RECHECK):]}')
+        return
+    line = add_mistake(_subject_of(m['subject']), m['type'], RECHECK + m['text'], m['chapter'], days=7, quiet=True)
+    print(f'Fixed: {m["text"]}\nCheck again on {line.rsplit("redo ", 1)[1]} (added to MISTAKES.md).')
 
 
 # ---------------------------------------------------------------- study desk: mistake patterns and drills
@@ -1399,8 +1424,20 @@ def mistake_analysis(D, subject=None):
     """Patterns in the logged mistakes and the drills they call for. Nothing is invented:
     with no mistakes logged, there are no patterns and no drills."""
     tstr = today().isoformat()
-    E = [e for e in mistake_entries(D) if not subject or e['subject'] == subject]
-    A = {'entries': E, 'patterns': [], 'drills': [], 'by_subject': {}, 'by_type': {}, 'by_chapter': {}}
+    E_all = [e for e in mistake_entries(D) if not subject or e['subject'] == subject]
+    # 'check again' lines are second redos of fixed mistakes: drills, but not new mistakes
+    rechecks = [e for e in E_all if e['text'].startswith(RECHECK.strip())]
+    E = [e for e in E_all if e not in rechecks]
+    A = {'entries': E, 'rechecks': rechecks, 'patterns': [], 'drills': [], 'by_subject': {}, 'by_type': {},
+         'by_chapter': {}}
+    for e in sorted(rechecks, key=lambda e: e['redo']):
+        if not e['fixed'] and e['redo'] and e['redo'] <= tstr:
+            where = e['chapter'] or 'this subject'
+            A['drills'].append({'subject': e['subject'] if e['subject'] != 'other' else '', 'chapter': e['chapter'],
+                                'kind': 'recheck', 'why': 'a week after you fixed it',
+                                'do': f'Check again, without notes: {e["text"][len(RECHECK):]}. '
+                                      f'Right: tick it. Wrong: log it as a new mistake in {where}.',
+                                'files': [mistakes_path()]})
     if not E:
         return A
     for e in E:
@@ -1499,6 +1536,10 @@ def mistakes_report(subject=None):
     A = mistake_analysis(desk_data(), subject)
     E = A['entries']
     L = [f'Mistake patterns{" for " + desk_name(subject) if subject else ""} ({today().isoformat()})', '']
+    if not E and A['drills']:
+        L += ['Every logged mistake is fixed. Second redos due:', '']
+        L += [f'  {i}. {d["do"]}' for i, d in enumerate(A['drills'], 1)]
+        return '\n'.join(L) + '\n'
     if not E:
         L += ['No mistakes logged yet, so there are no patterns or drills to suggest.',
               f'Both logs are empty: {mistakes_path()} and the study-desk mistakes table.',
@@ -2100,6 +2141,11 @@ def main():
                      f'       TYPE is one of: {", ".join(MISTAKE_TYPES)}')
         return add_mistake(subject_key(pos[0], allow_other=False), pos[1].lower(), ' '.join(pos[2:]),
                            vals.get('chapter', ''))
+
+    if '--fix-mistake' in flags:
+        if len(pos) != 1:
+            sys.exit('usage: mdv --fix-mistake N   (N from the open list on the desk or the TUI Practice tab)')
+        return fix_mistake(number(pos[0], 'the mistake number'))
 
     if '--mistakes' in flags:
         sys.stdout.write(mistakes_report(subject_key(pos[0], allow_other=False) if pos else None))
