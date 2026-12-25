@@ -236,6 +236,8 @@ class Desk(unittest.TestCase):
         self.assertIn('0.8 h a day keeps it on time', out)  # 9 h for 3 groups left, over 25 Dec..4 Jan
         self.assertIn('next paper Sat 2 Jan 2027 (8 days): MOCK_01', out)
         self.assertIn('About 15 hours of chapter study are left', out)  # 6 h + 9 h
+        top = self.mdv('--desk', '--print').stdout.split('Right now')[0]
+        self.assertIn('Accountancy board exam in 60 days (Tue 23 Feb 2027), on track.', top)
 
     def test_countdown_says_behind_late_today_and_over(self):
         out = self.countdown('2027-01-03')

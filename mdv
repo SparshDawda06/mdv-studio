@@ -1450,6 +1450,18 @@ def buffer_words(s):
     return [f'{s["buffer"]} days to the exam' if late else f'{s["buffer"]} days to revise before the exam']
 
 
+def countdown_line(B):
+    """One line for the top of a page: the next board exam, the days left and that subject's status."""
+    nx = B.get('next')
+    if not nx:
+        return 'All board exams are over.' if B.get('by_exam') else ''
+    t = B['today']
+    if nx['to_exam'] == 0:
+        return f'{nx["name"]} board exam today.'
+    return (f'{nx["name"]} board exam in {plural(nx["to_exam"], "day")} ({nice_day(nx["exam"], t)})'
+            + ('' if nx['state'] in ('later', 'over') else f', {nx["state"]}') + '.')
+
+
 def board_markdown(B, base=None):
     """The board exam countdown as a Super-MD section (dashboard and `mdv --board`)."""
     t = B['today']
@@ -1551,7 +1563,10 @@ def desk_markdown():
     L.append('')
 
     # ---- board exam countdown
-    L += board_markdown(board(D, t), plan_dir())
+    B = board(D, t)
+    if countdown_line(B):
+        L[4:4] = [f'**{countdown_line(B)}**', '']  # under the title, above everything else
+    L += board_markdown(B, plan_dir())
 
     # ---- today
     plan = D['plan']

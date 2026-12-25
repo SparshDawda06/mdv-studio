@@ -257,7 +257,13 @@ def stopwatch_rows(run, at):
 def study_rows(D, at):
     t = at.date()
     tstr = t.isoformat()
-    L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website'), '']
+    L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website')]
+    B = mdv.board(D, t)
+    nx = B['next']
+    if nx:
+        n = nx['to_exam']
+        L.append([(mdv.countdown_line(B), 'late' if n <= 14 else 'due' if n <= 30 else 'acc')])
+    L.append('')
     run = D['timer'].get('running')
     if run:
         L += stopwatch_rows(run, at)
