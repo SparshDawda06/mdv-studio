@@ -549,11 +549,13 @@ def ask(stdscr, label):
     The live redraw pauses meanwhile."""
     h, w = stdscr.getmaxyx()
     label = label.rstrip() + ' '
+    full = label
     text = ''
     stdscr.timeout(-1)
     curses.curs_set(1)
     try:
         while True:
+            label = full if len(full) <= w - 21 else full[:max(0, w - 23)] + '… '  # keep room to type
             room = max(1, w - 1 - len(label))
             shown = text[-room:]
             put(stdscr, h - 2, 0, [(label, 'msg'), (shown, 'sel')], w - 1, fill='sel')
@@ -1193,10 +1195,14 @@ def _tab_key(stdscr, state, k):
             except ValueError:
                 state['msg'] = 'A number, please. Nothing changed.'
                 return None
-            open_m = [m for m in data()[0]['mistakes'] if not m['fixed']]  # fresh, in case it changed
             if 0 <= idx < len(open_m):
-                m = open_m[idx]
-                act(state, mdv.toggle_checkbox, mdv.mistakes_path(), m['line'])
+                m = open_m[idx]  # the one on screen when you answered; find it again, the file may have moved
+                same = lambda x: all(x[f] == m[f] for f in ('date', 'subject', 'type', 'text', 'redo'))
+                now = [x for x in mdv.read_mistakes() if not x['fixed'] and same(x)]
+                if not now:
+                    state['msg'] = 'That mistake changed or is already fixed. Nothing changed.'
+                    return None
+                act(state, mdv.toggle_checkbox, mdv.mistakes_path(), now[0]['line'])
                 if state['msg'] == 'ticked':
                     state['msg'] = f'Fixed mistake {idx + 1}: {mdv.desk_name(m["subject"])}, {m["text"][:60]}'
             else:
