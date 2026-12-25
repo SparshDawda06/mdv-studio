@@ -23,6 +23,7 @@ import io
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -70,6 +71,130 @@ HELP = [
 ]
 
 
+# ---------------------------------------------------------------- colour
+
+# A row is a plain string or a list of (text, style) pieces. Styles: '' normal, h header,
+# dim, faint, ok (green, done), due (yellow), late (red), acc (accent), key (a key chip),
+# sel (the selected line). ATTR maps them to curses attributes once colour is set up.
+ATTR = {}
+
+
+def init_colours():
+    """Colour pairs on a dark background. Falls back to bold, dim and reverse without colour."""
+    A = curses
+    base = {'': A.A_NORMAL, 'h': A.A_BOLD, 'dim': A.A_DIM, 'faint': A.A_DIM, 'ok': A.A_BOLD,
+            'due': A.A_BOLD, 'late': A.A_BOLD | A.A_UNDERLINE, 'acc': A.A_BOLD, 'key': A.A_REVERSE,
+            'sel': A.A_REVERSE, 'bar': A.A_REVERSE, 'tabon': A.A_BOLD, 'taboff': A.A_REVERSE,
+            'brand': A.A_REVERSE | A.A_BOLD, 'foot': A.A_DIM, 'msg': A.A_BOLD, 'you': A.A_BOLD,
+            'run': A.A_BOLD, 'panel': A.A_NORMAL, 'rule': A.A_DIM, 'fkey': A.A_REVERSE | A.A_BOLD}
+    ATTR.clear()
+    ATTR.update(base)
+    if not curses.has_colors():
+        return
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+    except curses.error:
+        return
+    rich = curses.COLORS >= 256
+    bg = 234 if rich else curses.COLOR_BLACK
+    bar = 236 if rich else curses.COLOR_BLACK
+    pbg = 235 if rich else curses.COLOR_BLACK
+    C = (lambda n256, n8: n256 if rich else n8)
+    spec = {  # style: (fg, bg, extra attribute)
+        '': (C(252, curses.COLOR_WHITE), bg, 0),
+        'h': (C(117, curses.COLOR_CYAN), bg, A.A_BOLD),
+        'dim': (C(245, curses.COLOR_WHITE), bg, 0 if rich else A.A_DIM),
+        'faint': (C(239, curses.COLOR_WHITE), bg, 0 if rich else A.A_DIM),
+        'ok': (C(114, curses.COLOR_GREEN), bg, 0),
+        'due': (C(221, curses.COLOR_YELLOW), bg, 0),
+        'late': (C(203, curses.COLOR_RED), bg, A.A_BOLD),
+        'acc': (C(117, curses.COLOR_CYAN), bg, 0),
+        'key': (C(234, curses.COLOR_BLACK), C(117, curses.COLOR_CYAN), A.A_BOLD),
+        'sel': (C(255, curses.COLOR_WHITE), C(24, curses.COLOR_BLUE), A.A_BOLD),
+        'bar': (C(250, curses.COLOR_WHITE), bar, 0),
+        'tabon': (C(234, curses.COLOR_BLACK), C(117, curses.COLOR_CYAN), A.A_BOLD),
+        'taboff': (C(246, curses.COLOR_WHITE), bar, 0),
+        'brand': (C(117, curses.COLOR_CYAN), bar, A.A_BOLD),
+        'foot': (C(246, curses.COLOR_WHITE), bar, 0),
+        'msg': (C(221, curses.COLOR_YELLOW), bar, A.A_BOLD),
+        'you': (C(117, curses.COLOR_CYAN), pbg, A.A_BOLD),
+        'run': (C(114, curses.COLOR_GREEN), bg, A.A_BOLD),
+        'panel': (C(252, curses.COLOR_WHITE), pbg, 0),
+        'rule': (C(238, curses.COLOR_WHITE), bg, 0 if rich else A.A_DIM),
+        'pdim': (C(245, curses.COLOR_WHITE), pbg, 0 if rich else A.A_DIM),
+        'perr': (C(203, curses.COLOR_RED), pbg, A.A_BOLD),
+        'ptitle': (C(234, curses.COLOR_BLACK), C(114, curses.COLOR_GREEN), A.A_BOLD),
+        'fkey': (C(117, curses.COLOR_CYAN), bar, A.A_BOLD),
+    }
+    for i, (name, (fg, b, extra)) in enumerate(spec.items(), 1):
+        try:
+            curses.init_pair(i, fg, b)
+            ATTR[name] = curses.color_pair(i) | extra
+        except curses.error:
+            pass
+    ATTR.setdefault('pdim', curses.A_DIM)
+    ATTR.setdefault('perr', curses.A_BOLD)
+    ATTR.setdefault('ptitle', curses.A_REVERSE)
+    ATTR.setdefault('fkey', curses.A_BOLD)
+
+
+def plain(row):
+    return row if isinstance(row, str) else ''.join(t for t, _ in row)
+
+
+def put(win, y, x, row, width, fill=None):
+    """Draw one row of pieces at (y, x), cut to width. fill pads the rest in that style."""
+    if width <= 0:
+        return
+    pieces = [(row, '')] if isinstance(row, str) else row
+    used = 0
+    for text, style in pieces:
+        if used >= width:
+            break
+        text = text[:width - used]
+        try:
+            win.addstr(y, x + used, text, ATTR.get(style, 0))
+        except curses.error:
+            pass  # writing the very last cell of the screen raises; the text is drawn
+        used += len(text)
+    if fill is not None and used < width:
+        try:
+            win.addstr(y, x + used, ' ' * (width - used), ATTR.get(fill, 0))
+        except curses.error:
+            pass
+
+
+def bar(pct, width=16, style='ok'):
+    """A coloured progress bar with the percentage after it."""
+    pct = max(0, min(100, int(round(pct))))
+    n = round(pct * width / 100)
+    return [('█' * n, style), ('░' * (width - n), 'faint'), (f' {pct:3d}%', 'dim')]
+
+
+def head(title, note=''):
+    return [(title, 'h')] + ([('   ' + note, 'dim')] if note else [])
+
+
+def clean(text):
+    """Markdown links and stray spaces out, so a line reads like the website shows it."""
+    return ' '.join(re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', text or '').replace('**', '').split())
+
+
+def days_style(days, soon=7):
+    if days is None:
+        return 'dim'
+    return 'late' if days < 0 else 'due' if days <= soon else 'dim'
+
+
+def days_text(days):
+    if days is None:
+        return ''
+    if days < 0:
+        return f'{-days} days late'
+    return 'today' if days == 0 else f'{days} days'
+
+
 # ---------------------------------------------------------------- data and rows
 
 CACHE = {}
@@ -98,101 +223,149 @@ def today_minutes(D, tstr):
     return per
 
 
+def stopwatch_rows(run, at):
+    """The live stopwatch: hours, minutes and seconds since the timer started."""
+    start = datetime.datetime.fromisoformat(run['start'])
+    if run.get('kind') == 'break':
+        end = run.get('until', '')
+        left = ''
+        try:
+            secs = int((datetime.datetime.fromisoformat(end) - at).total_seconds())
+            left = f'   {max(0, secs) // 60:02d}:{max(0, secs) % 60:02d} left' if end else ''
+        except ValueError:
+            pass
+        return [[('  ON A BREAK  ', 'key'), (f'  since {start:%H:%M}', 'due'),
+                 (f', until {end[11:16]}' if end else '', 'due'), (left, 'due')]]
+    secs = max(0, int((at - start).total_seconds()))
+    clock = f'{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}'
+    topic = f' - {run["topic"]}' if run.get('topic') else ''
+    how = 'POMODORO' if run.get('kind') == 'pomo' else 'RUNNING'
+    return [[(f'  {how}  ', 'tabon'), ('  ' + mdv.desk_name(run['subject']) + topic, 'run'),
+             ('   ' + clock, 'run'), (f'   since {start:%H:%M} · {secs // 60} min so far · x stops', 'dim')]]
+
+
 def study_rows(D, at):
     t = at.date()
     tstr = t.isoformat()
-    L = [f'{t:%A %d %B %Y}. The study desk in the terminal, same data as the website.', '']
+    L = [head(f'{t:%A %d %B %Y}', 'the study desk in the terminal, same data as the website'), '']
     run = D['timer'].get('running')
-    L.append(mdv.running_line(run, at) if run else 'No timer running.')
+    if run:
+        L += stopwatch_rows(run, at)
+    else:
+        L.append([('No timer running. ', 'dim'), ('Press 1 to 5 to start a subject.', 'dim')])
     per = today_minutes(D, tstr)
-    tot = sum(per.values())
-    L.append('Studied today: ' + (', '.join(f'{mdv.desk_name(k)} {mdv.hm(v)}' for k, v in sorted(per.items()))
-                                  + f' (total {mdv.hm(tot)})' if tot else 'nothing timed yet.'))
-    L += ['', 'Subjects  (1-5 start, x stop)', '']
+    live = dict(per)
+    if run and run.get('kind') != 'break' and run.get('subject'):
+        mins = (at - datetime.datetime.fromisoformat(run['start'])).total_seconds() / 60
+        live[run['subject']] = live.get(run['subject'], 0) + max(0, mins)
+    tot = sum(live.values())
+    L.append([('Studied today: ', 'dim')] + (
+        [(', '.join(f'{mdv.desk_name(k)} {mdv.hm(v)}' for k, v in sorted(live.items())), ''),
+         (f'   total {mdv.hm(tot)}', 'ok')] if tot else [('nothing timed yet.', 'dim')]))
+    L += ['', head('Subjects', '1-5 start · x stop'), '']
     for i, key in enumerate(mdv.SUBJECT_ORDER, 1):
         g = D['status'].get(key, [])
         done = sum(1 for x in g if x['done'])
-        L.append(f'[{i}] {mdv.desk_name(key)}: {done} of {len(g)} groups · today {mdv.hm(per.get(key, 0))}')
+        pct = 100 * done / len(g) if g else 0
+        on = run and run.get('subject') == key and run.get('kind') != 'break'
+        L.append([(f' {i} ', 'key'), (f'  {mdv.desk_name(key):<18}', 'run' if on else ''),
+                  *bar(pct, 16, 'ok' if done == len(g) and g else 'acc'),
+                  (f'  {done:>2} of {len(g):<2} groups', 'dim'),
+                  (f'   today {mdv.hm(live.get(key, 0))}', 'ok' if live.get(key) else 'faint')])
     sess = [s for s in D['timer']['sessions'] if s.get('day') == tstr]
     if sess:
-        L += ['', 'Sessions on this PC today', '']
+        L += ['', head('Sessions on this PC today'), '']
         for s in sess:
             topic = f' - {s["topic"]}' if s.get('topic') else ''
-            L.append(f'  {mdv.desk_name(s["subject"])}{topic}: {mdv.hm(mdv.session_minutes(s))}')
+            L.append([('  ' + mdv.desk_name(s['subject']) + topic, ''),
+                      (f'  {mdv.hm(mdv.session_minutes(s))}', 'ok')])
     day = next((d for d in (D['export'] or {}).get('tables', {}).get('days', {}).get('rows', [])
                 if d.get('date') == tstr), None)
     if day:
-        L += ['', f'Study day: started {day.get("started_local", "?")}'
-                  + (f', ended {day.get("ended_local", "?")}' if day.get('ended_local') else ' (still open).')]
+        L += ['', [('Study day: ', 'dim'), (f'started {day.get("started_local", "?")}', ''),
+                   ((f', ended {day.get("ended_local", "?")}' if day.get('ended_local')
+                     else ' (still open)'), 'dim')]]
     return L
 
 
 def plan_rows(D, at):
     t = at.date()
     tstr = t.isoformat()
-    L = ['Plan: today, tomorrow and what is coming up.', '']
+    L = [head('Plan', 'today, tomorrow and what is coming up'), '']
     win = mdv.current_window(D['plan']['windows'], t)
     if win:
-        L.append(f'Main work: {win["main"]}' + (f'. Also: {win["also"]}' if win['also'] else ''))
+        L.append([('Main work: ', 'dim'), (win['main'], 'h')])
+        if win['also']:
+            L.append([('Also:      ', 'dim'), (win['also'], '')])
         L.append('')
     else:
-        L.append('No study window in 07_COMPLETION_PLAN.md covers today.')
-        L.append('')
+        L += [[('No study window in 07_COMPLETION_PLAN.md covers today.', 'due')], '']
     tabs = (D['export'] or {}).get('tables', {})
     items = tabs.get('plan_items', {}).get('rows', [])
     for label, want in (('study-desk plan for today', tstr),
                         ('study-desk plan for tomorrow', (t + datetime.timedelta(days=1)).isoformat())):
         rows = [p for p in items if p.get('plan_date') == want]
         if rows:
-            L += [label + ':', '']
+            L += [head(label), '']
             for p in sorted(rows, key=lambda x: x.get('position') or 0):
-                text = ' '.join((p.get('text') or '').split())
-                L.append(f'  {"(done) " if p.get("done") else ""}{mdv.desk_name(p.get("subject"))}: {text[:90]}')
+                text = clean(p.get('text'))
+                done = p.get('done')
+                L.append([('  [x] ' if done else '  [ ] ', 'ok' if done else 'due'),
+                          (f'{mdv.desk_name(p.get("subject"))}: ', 'dim' if done else 'acc'),
+                          (text[:90], 'dim' if done else '')])
             L.append('')
-    L += ['Next unticked group per subject:', '']
+    L += [head('Next unticked group per subject', 't ticks one, with your words'), '']
     for key in mdv.SUBJECT_ORDER:
-        nxt = next((g for g in D['status'].get(key, []) if not g['done']), None)
+        g = D['status'].get(key, [])
+        nxt = next((x for x in g if not x['done']), None)
         if nxt:
-            n = D['status'][key].index(nxt) + 1
-            L.append(f'  {mdv.desk_name(key)} group {n}: {nxt["text"][:80]}')
+            n = g.index(nxt) + 1
+            L.append([(f'  {mdv.desk_name(key):<18}', 'acc'), (f'group {n:<3}', 'dim'), (clean(nxt['text'])[:90], '')])
+        elif g:
+            L.append([(f'  {mdv.desk_name(key):<18}', 'acc'), ('all groups ticked', 'ok')])
     return L
 
 
 def board_rows(D, at):
     t = at.date()
-    L = ['Board: days to the target and the exams, progress per subject.', '']
+    L = [head('Board', 'days to the exams, progress per subject, paper dates'), '']
     exams = ((D['export'] or {}).get('schedule') or {}).get('exams', [])
     if exams:
-        L += ['Exams', '']
+        L += [head('Exams'), '']
         for e in sorted(exams, key=lambda x: x.get('date') or ''):
             try:
                 left = (datetime.date.fromisoformat(e['date']) - t).days
             except Exception:
                 left = None
-            L.append(f'  {mdv.desk_name(e.get("subject"))}: {e.get("date", "?")}'
-                     + (f' ({left} days)' if left is not None else ''))
+            L.append([(f'  {mdv.desk_name(e.get("subject")):<18}', ''), (f'{e.get("date", "?"):<12}', 'dim'),
+                      (days_text(left), days_style(left, 14))])
         L.append('')
-    L += ['Progress per subject', '']
+    L += [head('Progress per subject', 'finish-by dates from 07_COMPLETION_PLAN.md'), '']
     for key in mdv.SUBJECT_ORDER:
         g = D['status'].get(key, [])
         done = sum(1 for x in g if x['done'])
-        pct = round(100 * done / len(g)) if g else 0
+        pct = 100 * done / len(g) if g else 0
         fin = D['plan']['finish'].get(key)
         days = (fin - t).days if fin else None
-        L.append(f'  {mdv.desk_name(key)}: {done} of {len(g)} {mdv.progress_bar(pct)}'
-                 + (f' · finish by {fin:%d %b}' if fin else '')
-                 + (f' ({days} days)' if days is not None else ''))
+        finished = bool(g) and done == len(g)
+        row = [(f'  {mdv.desk_name(key):<18}', ''), *bar(pct, 20, 'ok' if finished else 'acc'),
+               (f'  {done:>2} of {len(g):<2}', 'dim')]
+        if fin:
+            row += [(f'   finish by {fin:%d %b}  ', 'dim'),
+                    ('done' if finished else days_text(days), 'ok' if finished else days_style(days))]
+        L.append(row)
     soon = [p for p in D['plan']['papers'] if p['date'] and 0 <= (p['date'] - t).days <= 21]
     if soon:
-        L += ['', 'Papers due within 21 days', '']
+        L += ['', head('Papers due within 21 days'), '']
         for p in soon:
-            L.append(f'  {p["label"]}: {mdv.desk_name(p["subject"])} — {p["paper"][:70]}')
+            d = (p['date'] - t).days
+            L.append([(f'  {p["label"]:<14}', days_style(d, 3)), (f'{mdv.desk_name(p["subject"])}: ', 'acc'),
+                      (clean(p['paper'])[:80], '')])
     return L
 
 
 def history_rows(D, at):
-    t = at.date()
-    L = ['History: the last seven study days, minutes per subject.', '']
+    L = [head('History', 'the last seven study days, minutes per subject'), '']
     per_day = {}
     tabs = (D['export'] or {}).get('tables', {})
     for (day, subj), v in mdv.export_minutes(tabs).items():
@@ -202,42 +375,50 @@ def history_rows(D, at):
             per_day.get(s.get('day', ''), {}).get(s['subject'], 0) + mdv.session_minutes(s)
     days = sorted(d for d in per_day if d)[-7:]
     if not days:
-        L.append('No study days recorded yet.')
+        L.append([('No study days recorded yet.', 'dim')])
         return L
+    most = max(sum(per_day[d].values()) for d in days) or 1
     for day in days:
         mins = per_day[day]
         total = sum(mins.values())
-        bar = '█' * min(40, int(total / 15))
+        n = max(1 if total else 0, round(36 * total / most))
         parts = ', '.join(f'{mdv.desk_name(k)} {mdv.hm(v)}' for k, v in sorted(mins.items()))
-        L.append(f'  {day}  {bar} {mdv.hm(total)}')
-        L.append(f'      {parts}')
+        L.append([(f'  {day}  ', 'dim'), ('█' * n, 'ok' if total >= 180 else 'acc'),
+                  ('░' * (36 - n), 'faint'), (f'  {mdv.hm(total)}', 'h')])
+        L.append([('              ' + parts, 'dim')])
     week = sum(sum(per_day[d].values()) for d in days)
-    L += ['', f'Total over these {len(days)} days: {mdv.hm(week)} ({week / 60:.1f} hours).']
+    L += ['', [(f'Total over these {len(days)} days: ', 'dim'), (f'{mdv.hm(week)}', 'ok'),
+               (f' ({week / 60:.1f} hours)', 'dim')]]
     return L
 
 
 def practice_rows(D, cards, srs, at):
     t = at.date()
     tstr = t.isoformat()
-    L = ['Practice: mistakes, flashcards and papers.', '']
+    L = [head('Practice', 'mistakes, flashcards and papers'), '']
     open_m = [m for m in D['mistakes'] if not m['fixed']]
     due_m = [m for m in open_m if m['redo'] <= tstr]
-    L.append(f'Mistakes: {len(open_m)} open, {len(due_m)} due for redo today.')
+    L.append(head('Mistakes', 'f fixes one, m logs one'))
+    L.append([(f'  {len(open_m)} open, ', ''), (f'{len(due_m)} due for redo today', 'due' if due_m else 'dim')])
+    L.append('')
     for i, m in enumerate(open_m[:12], 1):
-        L.append(f'  {i}. {m["date"]} {mdv.desk_name(m["subject"])}'
-                 + (f' · {m["chapter"]}' if m['chapter'] else '')
-                 + f' [{m["type"]}] {m["text"][:60]} (redo {m["redo"]})')
-    L += ['', 'Flashcards', '']
+        st = 'late' if m['redo'] < tstr else 'due' if m['redo'] == tstr else 'dim'
+        L.append([(f'  {i:>2}. ', 'dim'), (f'{mdv.desk_name(m["subject"])}', 'acc'),
+                  (f' · {m["chapter"]}' if m['chapter'] else '', 'dim'), (f' [{m["type"]}] ', 'dim'),
+                  (m['text'][:60], ''), (f'  redo {m["redo"]}', st)])
+    L += ['', head('Flashcards', 'c starts the quiz'), '']
     due = sum(1 for c in cards if c['id'] in srs and srs[c['id']]['due'] <= tstr)
     new = sum(1 for c in cards if c['id'] not in srs)
     weak = sum(1 for c in cards if c['id'] in srs and srs[c['id']]['box'] <= 2)
-    L.append(f'  {len(cards)} cards: {due} due, {new} never asked, {weak} weak. Press c for the quiz.')
+    L.append([(f'  {len(cards)} cards: ', ''), (f'{due} due', 'due' if due else 'dim'), (', ', 'dim'),
+              (f'{new} never asked', 'acc'), (', ', 'dim'), (f'{weak} weak', 'late' if weak else 'dim'),
+              ('. Press c for the quiz.', 'dim')])
     return L
 
 
 def library_rows(D, stack, at_idx):
     cur = stack[-1] if stack else mdv.default_study()
-    L = [f'Library: {cur.replace(str(os.path.expanduser("~")), "~", 1)}', '']
+    L = [head('Library', cur.replace(str(os.path.expanduser('~')), '~', 1)), '']
     dirs, files = [], []
     for name in sorted(os.listdir(cur)):
         full = os.path.join(cur, name)
@@ -249,11 +430,14 @@ def library_rows(D, stack, at_idx):
             files.append(name)
     entries = dirs + files
     for i, name in enumerate(entries):
-        mark = '>' if i == at_idx else ' '
-        kind = '[dir] ' if i < len(dirs) else '[note]'
-        L.append(f' {mark} {kind} {name}' + ('/' if i < len(dirs) else ''))
+        is_dir = i < len(dirs)
+        if i == at_idx:
+            L.append([(f' > {"[dir] " if is_dir else "[note]"} {name}{"/" if is_dir else ""} ', 'sel')])
+        else:
+            L.append([('   ', ''), ('[dir] ' if is_dir else '[note]', 'faint'),
+                      (f' {name}{"/" if is_dir else ""}', 'acc' if is_dir else '')])
     if stack:
-        L += ['', 'u goes up.']
+        L += ['', [('u goes up.', 'dim')]]
     return L, dirs, files
 
 
@@ -299,7 +483,7 @@ TICK_MS = 200  # the loop wakes this often, so the stopwatch and the AI panel st
 
 def screen_text(tab, body):
     """The current tab as plain text, for the agent."""
-    return '\n'.join([f'Tab: {tab}', ''] + list(body))
+    return '\n'.join([f'Tab: {tab}', ''] + [plain(r) for r in body])
 
 
 class Agent:
@@ -485,6 +669,8 @@ def loop(stdscr):
     curses.curs_set(0)
     stdscr.keypad(True)
     stdscr.timeout(TICK_MS)
+    init_colours()
+    stdscr.bkgd(' ', ATTR.get('', 0))
     state = STATE
 
     def rows():
@@ -506,15 +692,18 @@ def loop(stdscr):
         return rows_
 
     def draw_panel(x, w, h):
-        """The AI panel on the right: a border, the transcript, the input line."""
+        """The AI panel on the right: its own darker background, the transcript, the input line."""
         for y in range(1, h - 1):
-            stdscr.addch(y, x, curses.ACS_VLINE)
+            put(stdscr, y, x, [('│', 'rule')], w, fill='panel')
         x += 2
         w -= 3
         busy = AGENT.busy()
-        status = (f'thinking {int(time.time() - AGENT.started)}s' if busy else 'ready')
-        stdscr.addnstr(1, x, f'AI  qwen4 study agent  ({status})'[:w], w, curses.A_BOLD)
-        top, bottom = 3, h - 4
+        dots = '.' * (int(time.time() * 2) % 4)
+        status = (f'thinking {int(time.time() - AGENT.started)}s{dots}' if busy else 'ready')
+        put(stdscr, 1, x, [(' AI ', 'ptitle'), ('  qwen4 study agent  ', 'you'),
+                           (status, 'you' if busy else 'pdim')], w)
+        put(stdscr, 2, x, [('sees: the ' + TABS[state['tab']] + ' tab and the study folder', 'pdim')], w)
+        top, bottom = 4, h - 4
         lines = panel_lines(w)
         if not AGENT.log:
             lines = [(t, 'info') for t in textwrap.wrap(
@@ -523,40 +712,71 @@ def loop(stdscr):
         room = max(1, bottom - top + 1)
         state['pscroll'] = max(0, min(state['pscroll'], max(0, len(lines) - room)))
         end = len(lines) - state['pscroll']
+        style = {'you': 'you', 'tool': 'pdim', 'info': 'pdim', 'err': 'perr'}
         for i, (text, kind) in enumerate(lines[max(0, end - room):end]):
-            attr = {'you': curses.A_BOLD, 'tool': curses.A_DIM, 'info': curses.A_DIM,
-                    'err': curses.A_BOLD}.get(kind, curses.A_NORMAL)
-            stdscr.addnstr(top + i, x, text[:w], w, attr)
-        prompt = '> ' + state['input']
+            put(stdscr, top + i, x, [(text, style.get(kind, 'panel'))], w)
+        if state['pscroll']:
+            put(stdscr, bottom + 1, x, [(f'-- {state["pscroll"]} lines below, ] scrolls down --', 'pdim')], w)
         if state['typing']:
-            shown = prompt[-(w - 1):]
-            stdscr.addnstr(h - 2, x, shown.ljust(w)[:w], w, curses.A_REVERSE)
+            shown = ('> ' + state['input'])[-(w - 1):]
+            put(stdscr, h - 2, x, [(shown, 'sel')], w, fill='sel')
             return (h - 2, x + len(shown))
-        hint = 'i to ask a question' if not busy else 'answering... (K stops)'
-        stdscr.addnstr(h - 2, x, hint[:w], w, curses.A_DIM)
+        hint = 'answering... (K stops)' if busy else 'i to ask a question'
+        put(stdscr, h - 2, x, [(hint, 'pdim')], w)
         return None
+
+    def tab_bar(w):
+        pieces = [(' mdv study desk ', 'brand'), (' ', 'bar')]
+        for i, t in enumerate(TABS):
+            pieces.append((f' {t} ', 'tabon' if i == state['tab'] else 'taboff'))
+            pieces.append((' ', 'bar'))
+        run = data()[0]['timer'].get('running')
+        at = mdv.now()
+        right, rstyle = f'{at:%H:%M:%S} ', 'foot'
+        if run and run.get('kind') != 'break':
+            secs = max(0, int((at - datetime.datetime.fromisoformat(run['start'])).total_seconds()))
+            right = (f'{mdv.desk_name(run["subject"])} {secs // 3600:d}:{secs % 3600 // 60:02d}:'
+                     f'{secs % 60:02d}   ' + right)
+            rstyle = 'brand'
+        used = sum(len(t) for t, _ in pieces)
+        if used + len(right) < w:
+            pieces.append((' ' * (w - used - len(right)), 'bar'))
+            pieces.append((right, rstyle))
+        put(stdscr, 0, 0, pieces, w, fill='bar')
+
+    def foot_bar(text, h, w, is_msg=False):
+        if is_msg:
+            put(stdscr, h - 1, 0, [(' ' + text, 'msg')], w, fill='bar')
+            return
+        pieces = [(' ', 'foot')]
+        for part in text.split(' · '):
+            key, _, rest = part.partition(' ')
+            pieces += [(key, 'fkey'), (' ' + rest + '   ', 'foot')]
+        put(stdscr, h - 1, 0, pieces, w, fill='bar')
 
     def draw():
         stdscr.erase()
         h, w = stdscr.getmaxyx()
-        title = 'mdv study desk   ' + '  '.join(
-            ('*' + t + '*' if i == state['tab'] else t) for i, t in enumerate(TABS))
-        stdscr.addnstr(0, 0, title[:w - 1], w - 1, curses.A_REVERSE)
+        tab_bar(w)
         body = rows()
         pw = min(max(40, int(w * 0.45)), w - 30) if state['panel'] and w >= 70 else (
             w if state['panel'] else 0)
         bw = w - pw if pw < w else 0
-        body_h = max(1, h - 3)
+        body_h = max(1, h - 4)
         state['top'] = max(0, min(state['top'], max(0, len(body) - body_h)))
         if bw > 1:
             for i, r in enumerate(body[state['top']:state['top'] + body_h]):
-                stdscr.addnstr(1 + i, 0, r[:bw - 1], bw - 1)
+                put(stdscr, 2 + i, 1, r, bw - 2)
+            if len(body) > body_h:
+                more = f' {state["top"] + 1}-{min(len(body), state["top"] + body_h)} of {len(body)} lines '
+                put(stdscr, h - 2, max(0, bw - len(more) - 1), [(more, 'faint')], len(more))
         cursor = draw_panel(bw, pw, h) if state['panel'] else None
-        if state['panel']:
-            foot = state['msg'] or (PANEL_FOOT_TYPING if state['typing'] else PANEL_FOOT)
+        if state['msg']:
+            foot_bar(state['msg'], h, w, True)
+        elif state['panel']:
+            foot_bar(PANEL_FOOT_TYPING if state['typing'] else PANEL_FOOT, h, w)
         else:
-            foot = state['msg'] or FOOT[TABS[state['tab']]]
-        stdscr.addnstr(h - 1, 0, foot[:w - 1], w - 1, curses.A_DIM)
+            foot_bar(FOOT[TABS[state['tab']]], h, w)
         if cursor:
             curses.curs_set(1)
             stdscr.move(*cursor)
@@ -568,17 +788,17 @@ def loop(stdscr):
     def help_page():
         h, w = stdscr.getmaxyx()
         stdscr.erase()
-        y = 0
-        stdscr.addnstr(y, 0, 'Keys'.ljust(w - 1), w - 1, curses.A_REVERSE); y += 1
-        for head, items in HELP:
-            if y >= h - 2:
+        put(stdscr, 0, 0, [(' Keys ', 'brand'), ('  any key closes', 'foot')], w, fill='bar')
+        y = 2
+        for title, items in HELP:
+            if y >= h - 1:
                 break
-            stdscr.addnstr(y, 0, head.ljust(w - 1), w - 1, curses.A_BOLD); y += 1
+            put(stdscr, y, 1, [(title, 'h')], w - 2); y += 1
             for it in items:
-                if y >= h - 2:
+                if y >= h - 1:
                     break
-                stdscr.addnstr(y, 0, ('  ' + it)[:w - 1], w - 1); y += 1
-        stdscr.addnstr(h - 1, 0, 'any key closes'.ljust(w - 1), w - 1, curses.A_DIM)
+                key, sep, rest = it.partition('   ')
+                put(stdscr, y, 1, [('  ' + key, 'acc'), (sep + rest, '')], w - 2); y += 1
         stdscr.refresh()
         stdscr.timeout(-1)
         stdscr.getch()
